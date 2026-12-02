@@ -363,7 +363,7 @@ private struct RiderIdentityButtons: View {
     private struct Outcome: Decodable { let step: String }
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 8) {
             if methods["telegram"] == true {
                 if intent == "link" && linked.contains("telegram") {
                     Label("Telegram привязан", systemImage: "checkmark.circle")

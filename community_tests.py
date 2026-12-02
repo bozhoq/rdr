@@ -48,6 +48,30 @@ class CommunityTests(unittest.TestCase):
     def ranking(self, year):
         return self.call("POST", "/tops", self.me, {"metric": "rank", "season": year})
 
+    def test_telegram_authentication_and_account_binding(self):
+        self.enterContext(patch.dict(os.environ, {
+            "RIDER_TELEGRAM_CLIENT_ID": "1234", "RIDER_TELEGRAM_CLIENT_SECRET": "test-only",
+            "RIDER_TELEGRAM_CALLBACK": "https://example.invalid/auth/telegram/callback"}))
+        self.assertTrue(self.call("GET", "/account", self.me)["methods"]["telegram"])
+        def begin(device, intent):
+            return self.call("POST", "/account/identity/start", device, {"provider":"telegram","intent":intent})["state"]
+        def finish(device, state, status=200):
+            return self.call("POST", "/account/identity/finish", device,
+                             {"provider":"telegram","state":state,"code":"test"}, expect=status)
+        with patch.object(service.rider_identity, "subject", return_value="synthetic-subject"):
+            state = begin(self.me, "register")
+            finish(self.audience, state, 403)
+            self.assertEqual(finish(self.me, state)["step"], "complete")
+            finish(self.me, state, 403)
+            self.publish(self.me, "linkedrider")
+            self.assertEqual(finish(self.audience, begin(self.audience,"register"))["step"], "alreadyRegistered")
+            self.assertEqual(finish(self.audience, begin(self.audience,"signIn"))["step"], "complete")
+            self.assertEqual(self.call("GET","/registration",self.me)["profileID"],
+                             self.call("GET","/registration",self.audience)["profileID"])
+        with patch.object(service.rider_identity, "subject", return_value="other-subject"):
+            self.assertEqual(finish("c"*72, begin("c"*72,"signIn"))["step"], "unlinked")
+            finish(self.me, begin(self.me,"link"), 409)
+
     def test_season_totals_privacy_and_retries(self):
         self.call("GET", "/statistics", self.me, expect=403)
         self.stats([self.ride], expect=403)

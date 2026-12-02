@@ -16,6 +16,7 @@ from urllib.request import urlopen
 
 import rider_sos
 import rider_discovery
+import rider_identity
 
 VISIBILITY_FIELDS = ("publicProfile", "statsPublic", "recordsPublic")
 RECORD_FIELDS = {"height", "airtime", "distance", "heightSum"}
@@ -908,6 +909,8 @@ def application(env, start_response):
     secure = env.get("wsgi.url_scheme") == "https" or env.get("HTTPS") == "on"
     if (path, method) == ("/health", "GET"):
         return send("200 OK", {"status": "ready"})
+    if (path,method)==("/auth/telegram/callback","GET") and secure:
+        return rider_identity.callback(env.get("QUERY_STRING",""), start_response)
     view_path = re.fullmatch(r"/posts/([a-fA-F0-9-]{36})/view", path)
     if method == "GET" and view_path:
         try:
@@ -1007,10 +1010,17 @@ def application(env, start_response):
                 if not secure:
                     return send("403 Forbidden", {"error":"HTTPS required"})
                 try:
+                    if path in ("/account/identity/start","/account/identity/finish") and method=="POST":
+                        raw = read_json(env, 20000)
+                        if not isinstance(raw, dict): raise ValueError()
+                        status, result = rider_identity.handle(db,device,path,raw,env.get("REMOTE_ADDR",""))
+                        return send(status,result)
                     raw = read_json(env, 2048) if method == "POST" else {}
                     if not isinstance(raw, dict):
                         raise ValueError()
                     status, result = rider_discovery.account(db, owner, device, path, method, raw, env.get("REMOTE_ADDR", ""))
+                    if path=="/account" and method=="GET":
+                        result["methods"].update({name:True for name,on in rider_identity.available().items() if on})
                     return send(status, result)
                 except (ValueError, TypeError, RecursionError):
                     return send("400 Bad Request", {"error":"invalid account request"})
