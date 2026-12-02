@@ -1,5 +1,6 @@
 import SwiftUI
 import AudioToolbox
+import AuthenticationServices
 
 enum RiderAppearance: String, CaseIterable {
     case lagoon, system, light, dark
@@ -277,7 +278,7 @@ private struct RiderAccountAvailability: Decodable {
 
     var canRecover: Bool {
         if mfa == true { return passwordEnabled == true && linked.contains("email") && methods["email"] == true }
-        return passwordEnabled == true ||
+        return ((linked.contains("apple") && methods["apple"] == true) || (linked.contains("telegram") && methods["telegram"] == true)) || passwordEnabled == true ||
             (linked.contains("email") && methods["email"] == true && emailEnabled != false) ||
             (linked.contains("phone") && methods["phone"] == true && smsEnabled != false)
     }
@@ -293,6 +294,7 @@ struct RiderAccountAccessSettings: View {
     var body: some View {
         Form {
             RiderLoginSecurity(revision: revision)
+            RiderIdentityButtons(intent: "link") { _ in revision += 1 }
             RiderAccountVerification(intent: "auto", verified: { _ in revision += 1 })
             Section {
                 Button("Выйти из аккаунта", role: .destructive) { confirmingExit = true }
@@ -340,6 +342,120 @@ struct RiderAccountAccessSettings: View {
                 notice = "Не удалось выйти. Проверь подключение к Rider и повтори."
             }
         }
+    }
+}
+
+private struct RiderIdentityButtons: View {
+    let intent: String
+    let finished: (RiderCommunity.Registration) -> Void
+    @Environment(\.webAuthenticationSession) private var webSession
+    @State private var methods: [String: Bool] = [:]
+    @State private var linked: [String] = []
+    @State private var apple: Challenge?
+    @State private var busy = false
+    @State private var notice: String?
+
+    private struct Challenge: Decodable {
+        let state: String
+        let nonce: String
+        let url: URL?
+    }
+    private struct Outcome: Decodable { let step: String }
+
+    var body: some View {
+        Group {
+            if methods["telegram"] == true {
+                if intent == "link" && linked.contains("telegram") {
+                    Label("Telegram привязан", systemImage: "checkmark.circle")
+                } else {
+                    Button(intent == "link" ? "Привязать Telegram" : "Продолжить с Telegram") {
+                        Task { await telegram() }
+                    }.disabled(busy)
+                }
+            }
+            if methods["apple"] == true {
+                if intent == "link" && linked.contains("apple") {
+                    Label("Apple ID привязан", systemImage: "checkmark.circle")
+                } else {
+                    SignInWithAppleButton(.continue) { request in
+                        request.nonce = apple?.nonce
+                        request.state = apple?.state
+                        busy = true
+                    } onCompletion: { result in
+                        Task { await completeApple(result) }
+                    }
+                    .frame(height: 46)
+                    .disabled(busy || apple == nil)
+                }
+            }
+            if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
+        }
+        .task { await load() }
+    }
+
+    private func begin(_ provider: String) async throws -> Challenge {
+        try await RiderCommunity.decode("account/identity/start", method: "POST",
+            body: JSONEncoder().encode(["provider":provider, "intent":intent]))
+    }
+
+    @MainActor private func load() async {
+        guard let status: RiderAccountAvailability = try? await RiderCommunity.decode("account") else { return }
+        methods = status.methods
+        linked = status.linked
+        if methods["apple"] == true && !(intent == "link" && linked.contains("apple")) {
+            do { apple = try await begin("apple") }
+            catch { notice = "Не удалось начать вход с Apple. Открой этот экран ещё раз." }
+        }
+    }
+
+    @MainActor private func finish(_ fields: [String: String]) async throws {
+        let result: Outcome = try await RiderCommunity.decode("account/identity/finish", method: "POST",
+                                                               body: JSONEncoder().encode(fields))
+        switch result.step {
+        case "complete":
+            let registration: RiderCommunity.Registration = try await RiderCommunity.decode("registration")
+            if intent == "link" { await load() }
+            finished(registration)
+        case "passwordRequired": notice = "Включена двухэтапная проверка. Войди с паролем и кодом."
+        case "unlinked": notice = "Этот способ ещё не привязан. Для нового профиля выбери «Регистрация». Если профиль уже есть, войди в него и открой «Вход и восстановление»."
+        case "alreadyRegistered": notice = "У тебя уже есть профиль с этим способом входа. Выбери «Войти»."
+        default: throw URLError(.badServerResponse)
+        }
+    }
+
+    @MainActor private func telegram() async {
+        guard !busy else { return }
+        busy = true
+        notice = nil
+        defer { busy = false }
+        do {
+            let challenge = try await begin("telegram")
+            guard let url = challenge.url, url.scheme == "https", url.host == "oauth.telegram.org" else {
+                throw URLError(.badURL)
+            }
+            let reply = try await webSession.authenticate(using: url, callbackURLScheme: "rider-telegram-login")
+            let items = URLComponents(url: reply, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            guard reply.host == "complete", items.first(where: { $0.name == "state" })?.value == challenge.state,
+                  let code = items.first(where: { $0.name == "code" })?.value else { throw URLError(.userCancelledAuthentication) }
+            try await finish(["provider":"telegram","state":challenge.state,"code":code])
+        } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+            notice = nil
+        } catch { notice = "Вход через Telegram не завершён. Повтори попытку." }
+    }
+
+    @MainActor private func completeApple(_ result: Result<ASAuthorization, Error>) async {
+        defer { busy = false }
+        do {
+            let authorization = try result.get()
+            guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
+                  let bytes = credential.identityToken, let token = String(data: bytes, encoding: .utf8),
+                  let challenge = apple, credential.state == challenge.state else { throw URLError(.badServerResponse) }
+            notice = nil
+            try await finish(["provider":"apple","state":challenge.state,"token":token])
+        } catch let error as ASAuthorizationError where error.code == .canceled {
+            notice = nil
+        } catch { notice = "Вход с Apple не завершён. Проверь подключение и попробуй ещё раз." }
+        if linked.contains("apple") == false { apple = try? await begin("apple") }
     }
 }
 
@@ -770,8 +886,12 @@ struct RiderRegistrationView: View {
                     switch route {
                     case .register:
                         if contactVerified { profileForm }
-                        else { RiderAccountVerification(intent: route.intent, verified: acceptStatus) }
+                        else {
+                            RiderIdentityButtons(intent: "register", finished: acceptStatus)
+                            RiderAccountVerification(intent: route.intent, verified: acceptStatus)
+                        }
                     case .signIn:
+                        RiderIdentityButtons(intent: "signIn", finished: acceptStatus)
                         Picker("Способ входа", selection: $signIn) {
                             ForEach(SignIn.allCases) { option in Text(option.rawValue).tag(option) }
                         }.pickerStyle(.segmented)
