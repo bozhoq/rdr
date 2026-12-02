@@ -167,21 +167,7 @@ enum RiderCommunity {
         let showBirthday: Bool?
     }
 
-    private struct RegistrationPayload: Encodable {
-        let name: String
-        let username: String
-        let publicProfile: Bool
-        let statsPublic: Bool
-        let password: String
-        let totals = RiderTotals([])
-    }
 
-    static func register(name: String, username: String, publicProfile: Bool, statsPublic: Bool,
-                         password: String) async throws {
-        let payload = RegistrationPayload(name: name, username: username, publicProfile: publicProfile,
-                                          statsPublic: statsPublic, password: password)
-        let _: CommunityState = try await decode("registration", method: "PUT", body: JSONEncoder().encode(payload))
-    }
 
     static func unread() async throws -> RiderUnread {
         try await decode("unread")
@@ -648,7 +634,7 @@ struct RiderProfileView: View {
                             Toggle("Показывать день и месяц", isOn: $visibleBirth)
                         }
                     } label: { Label("День рождения", systemImage: "birthday.cake") }
-                    NavigationLink { RiderAccountAccessSettings(recorder: recorder) } label: { Label("Вход и восстановление", systemImage: "key") }
+                    NavigationLink { RiderAccountAccessSettings(recorder: recorder) } label: { Label("Способы входа", systemImage: "key") }
                     NavigationLink { RiderPhoneSettings() } label: { Label("Номер телефона", systemImage: "phone.fill") }
                 }
                 Section {

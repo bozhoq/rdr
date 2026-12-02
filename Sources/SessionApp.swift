@@ -78,8 +78,10 @@ struct SessionApp: App {
         WindowGroup {
             Group {
                 if needsSignIn {
-                    RiderRegistrationView(onDone: activate)
+                    RiderSignInView(onDone: activate)
                         .tint(RiderTheme.accent)
+                } else if RiderCommunity.endpoint != nil && !registrationComplete {
+                    ProgressView()
                 } else {
                     Tabs(recorder: recorder).id(accountID)
                 }

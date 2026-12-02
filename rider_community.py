@@ -910,7 +910,9 @@ def application(env, start_response):
     if (path, method) == ("/health", "GET"):
         return send("200 OK", {"status": "ready"})
     if (path,method)==("/auth/telegram/callback","GET") and secure:
-        return rider_identity.callback(env.get("QUERY_STRING",""), start_response)
+        with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
+            db.executescript(rider_identity.SCHEMA)
+            return rider_identity.callback(db, env.get("QUERY_STRING",""), start_response)
     view_path = re.fullmatch(r"/posts/([a-fA-F0-9-]{36})/view", path)
     if method == "GET" and view_path:
         try:
@@ -1002,7 +1004,7 @@ def application(env, start_response):
 
     with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
         db.execute("PRAGMA foreign_keys=ON")
-        db.executescript(SCHEMA + rider_sos.SCHEMA + rider_discovery.SCHEMA + rider_discovery.ACCOUNT_SCHEMA)
+        db.executescript(SCHEMA + rider_sos.SCHEMA + rider_discovery.SCHEMA + rider_discovery.ACCOUNT_SCHEMA + rider_identity.SCHEMA)
         with db:
             linked = db.execute("SELECT owner FROM login_devices WHERE device=?", (device,)).fetchone()
             owner = linked[0] if linked else device
@@ -1090,9 +1092,8 @@ def application(env, start_response):
                     if path == "/registration" and not doc.get("username"):
                         raise ValueError("username is required")
                     scores = score_rows(raw["records"]) if "records" in raw else None
-                    password = rider_discovery.password_bytes(raw["password"], creating=True) if path == "/registration" and "password" in raw else None
-                    if password is not None and not secure:
-                        return send("403 Forbidden", {"error":"HTTPS required"})
+                    if path == "/registration" and "password" in raw:
+                        raise ValueError("password sign-in is unavailable")
                 except (ValueError, TypeError, OverflowError, RecursionError):
                     return send("400 Bad Request", {"error": "invalid profile"})
                 db.execute("BEGIN IMMEDIATE")
@@ -1102,9 +1103,9 @@ def application(env, start_response):
                     old.get("name") == "Райдер" and (old.get("username") or "").startswith("rider_" + owner[:12])
                     and not old.get("publicProfile"))):
                     return send("200 OK", state(db, owner, include_directory=False))
-                if path == "/registration" and (password is not None or any(rider_discovery.login_methods().values())) and not db.execute(
+                if path == "/registration" and any(rider_discovery.login_methods().values()) and not db.execute(
                     "SELECT 1 FROM login_contacts WHERE owner=?", (owner,)).fetchone():
-                    return send("403 Forbidden", {"error":"verify an email address or phone number first"})
+                    return send("403 Forbidden", {"error":"sign in first"})
                 doc["onboardingPending"] = False
                 for key in VISIBILITY_FIELDS:
                     use_registration_default = path == "/registration" and key != "recordsPublic"
@@ -1139,8 +1140,6 @@ def application(env, start_response):
                     db.execute("INSERT INTO handles VALUES (?,?)", (handle, owner))
                 if scores is not None:
                     replace_records(db, owner, scores)
-                if password is not None:
-                    rider_discovery.new_password(db, owner, password)
             elif (path, method) == ("/statistics", "GET"):
                 row = db.execute("SELECT document FROM profiles WHERE id=?", (owner,)).fetchone()
                 if not row:
@@ -1193,6 +1192,8 @@ def application(env, start_response):
                 return send("200 OK", season_credit(db, owner, year, start, end))
             elif (path, method) == ("/me", "DELETE"):
                 db.execute("DELETE FROM follows WHERE owner=?", (owner,))
+                db.execute("DELETE FROM identity_returns WHERE state IN (SELECT state FROM identity_challenges WHERE owner=? OR device=?)", (owner,device))
+                db.execute("DELETE FROM identity_challenges WHERE owner=? OR device=?", (owner,device))
                 db.execute("DELETE FROM login_security WHERE owner=?", (owner,))
                 db.execute("DELETE FROM login_mfa_pending WHERE owner=? OR device=?", (owner,device))
                 db.execute("DELETE FROM login_resets WHERE owner=? OR device=?", (owner,device))

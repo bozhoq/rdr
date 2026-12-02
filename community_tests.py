@@ -48,29 +48,61 @@ class CommunityTests(unittest.TestCase):
     def ranking(self, year):
         return self.call("POST", "/tops", self.me, {"metric": "rank", "season": year})
 
-    def test_telegram_authentication_and_account_binding(self):
+    def test_telegram_callback_and_repeat_login(self):
         self.enterContext(patch.dict(os.environ, {
             "RIDER_TELEGRAM_CLIENT_ID": "1234", "RIDER_TELEGRAM_CLIENT_SECRET": "test-only",
             "RIDER_TELEGRAM_CALLBACK": "https://example.invalid/auth/telegram/callback"}))
-        self.assertTrue(self.call("GET", "/account", self.me)["methods"]["telegram"])
-        def begin(device, intent):
+        self.assertEqual(self.call("GET", "/account", self.me)["methods"], {"email":False,"telegram":True})
+
+        def begin(device, intent="login"):
             return self.call("POST", "/account/identity/start", device, {"provider":"telegram","intent":intent})["state"]
-        def finish(device, state, status=200):
+
+        def callback(state, query):
+            env = dict(REQUEST_METHOD="GET", PATH_INFO="/auth/telegram/callback",
+                       QUERY_STRING=f"state={state}&{query}", **{"wsgi.url_scheme":"https"})
+            headers = []
+            body = b"".join(service.application(env, lambda status, _: headers.append(status)))
+            return headers[0], body.decode()
+
+        def finish(device, state, status=200, **extra):
             return self.call("POST", "/account/identity/finish", device,
-                             {"provider":"telegram","state":state,"code":"test"}, expect=status)
-        with patch.object(service.rider_identity, "subject", return_value="synthetic-subject"):
-            state = begin(self.me, "register")
+                             {"provider":"telegram","state":state,**extra}, expect=status)
+
+        with patch.object(service.rider_identity, "subject", return_value=("stable-subject","Андрей")) as subject:
+            state = begin(self.me)
+            self.assertEqual(finish(self.me, state, code="not-authoritative")["step"], "pending")
             finish(self.audience, state, 403)
+            status, page = callback(state, "code=provider-only-code")
+            self.assertEqual(status, "200 OK")
+            self.assertIn("Вернуться в Rider", page)
+            self.assertNotIn("provider-only-code", page)
             self.assertEqual(finish(self.me, state)["step"], "complete")
+            self.assertEqual(subject.call_args.args[1], {"code":"provider-only-code"})
             finish(self.me, state, 403)
-            self.publish(self.me, "linkedrider")
-            self.assertEqual(finish(self.audience, begin(self.audience,"register"))["step"], "alreadyRegistered")
-            self.assertEqual(finish(self.audience, begin(self.audience,"signIn"))["step"], "complete")
-            self.assertEqual(self.call("GET","/registration",self.me)["profileID"],
-                             self.call("GET","/registration",self.audience)["profileID"])
-        with patch.object(service.rider_identity, "subject", return_value="other-subject"):
-            self.assertEqual(finish("c"*72, begin("c"*72,"signIn"))["step"], "unlinked")
-            finish(self.me, begin(self.me,"link"), 409)
+            self.assertEqual(callback(state, "code=again")[0], "400 Bad Request")
+            first = self.call("GET", "/registration", self.me)
+            self.assertFalse(first["required"])
+            self.assertEqual(first["name"], "Андрей")
+            state = begin(self.audience)
+            callback(state, "code=fresh-code")
+            subject.return_value = ("stable-subject","Другое имя")
+            self.assertEqual(finish(self.audience, state)["step"], "complete")
+            self.assertEqual(first["profileID"], self.call("GET", "/registration", self.audience)["profileID"])
+            self.assertEqual(self.call("GET", "/registration", self.audience)["name"], "Андрей")
+            other_device = "d"*72
+            self.publish(other_device, "other_rider")
+            state = begin(other_device, "link")
+            callback(state, "code=already-linked")
+            finish(other_device, state, 409)
+            subject.return_value = ("another-subject","Новое имя")
+            state = begin(other_device, "link")
+            callback(state, "code=new-link")
+            self.assertEqual(finish(other_device, state)["step"], "complete")
+            self.assertEqual(self.call("GET", "/registration", other_device)["name"], "other_rider")
+
+        state = begin("c"*72)
+        callback(state, "error=access_denied")
+        self.assertEqual(finish("c"*72, state)["step"], "cancelled")
 
     def test_season_totals_privacy_and_retries(self):
         self.call("GET", "/statistics", self.me, expect=403)
@@ -290,129 +322,37 @@ class CommunityTests(unittest.TestCase):
         self.now += 301
         self.call("POST", "/people/phone/verify", self.me, {"code":sms.call_args.args[1]}, expect=403)
 
-    def test_account_registration_and_recovery_by_phone_or_email(self):
-        self.enterContext(patch.dict(os.environ, {"RIDER_SMS_RU_API_ID":"test", "RIDER_SMTP_HOST":"localhost",
-                                                  "RIDER_SMTP_FROM":"rider@example.test"}))
-        sms = self.enterContext(patch.object(rider_discovery, "deliver"))
-        email = self.enterContext(patch.object(rider_discovery, "deliver_email"))
-        profile = dict(name="Rider", username="persistent", totals=self.totals)
-        self.call("PUT", "/registration", self.me, profile, expect=403)
-        self.assertEqual(self.call("GET", "/account", self.me)["methods"], {"phone":True,"email":True})
+    def test_email_code_creates_and_reopens_profile_without_registration(self):
+        self.enterContext(patch.dict(os.environ, {"RIDER_SMTP_HOST":"localhost",
+            "RIDER_SMTP_FROM":"rider@example.test", "RIDER_SMS_RU_API_ID":"unused"}))
+        sender = self.enterContext(patch.object(rider_discovery, "deliver_email"))
+        self.assertEqual(self.call("GET", "/account", self.me)["methods"], {"email":True})
+        self.call("POST", "/account/start", self.me, {"kind":"phone","contact":"+12025550101"}, expect=400)
+        self.call("POST", "/account/password-login", self.me, {}, expect=404)
 
-        def request(device, kind, contact, sender):
-            self.call("POST", "/account/start", device, {"kind":kind, "contact":contact})
+        def request(device, address, intent="login"):
+            self.call("POST", "/account/start", device, {"kind":"email","contact":address,"intent":intent})
             return sender.call_args.args[1]
 
-        def verify(device, code, expect=200):
-            return self.call("POST", "/account/verify", device, {"code":code}, expect=expect)
+        def verify(device, code, status=200):
+            return self.call("POST", "/account/verify", device, {"code":code}, expect=status)
 
-        number = "+12025550101"
         address = "rider@example.test"
-        code = request(self.me, "phone", number, sms)
-        verify(self.me, str((int(code)+1)%1_000_000).zfill(6), expect=403)
-        verify(self.me, code)
-        verify(self.me, code, expect=403)
-        first = self.call("PUT", "/registration", self.me, profile)["mine"]["id"]
-        verify(self.me, request(self.me, "email", "Rider@Example.Test", email))
-        self.assertEqual(self.call("GET", "/account", self.me)["linked"], ["email","phone"])
-        self.publish(self.me, "renamed")
+        code = request(self.me, address)
+        verify(self.audience, code, 403)
+        verify(self.me, str((int(code)+1)%1000000).zfill(6), 403)
+        self.assertTrue(verify(self.me, code)["verified"])
+        verify(self.me, code, 403)
+        first = self.call("GET", "/registration", self.me)
+        self.assertFalse(first["required"])
+        self.assertTrue(first["verified"])
 
         self.now += 61
-        verify(self.audience, request(self.audience, "email", address, email))
-        self.assertFalse(self.call("GET", "/registration", self.audience)["required"])
-        self.assertEqual(self.call("GET", "/me", self.audience)["mine"]["id"], first)
-        self.assertEqual(self.call("GET", "/registration", self.audience)["username"], "renamed")
-
-        third = "c"*72
-        verify(third, request(third, "phone", number, sms))
-        self.assertEqual(self.call("GET", "/me", third)["mine"]["id"], first)
-        separate = "d"*72
-        self.publish(separate, "separate")
+        verify(self.audience, request(self.audience, " Rider@Example.Test "))
+        self.assertEqual(self.call("GET", "/registration", self.audience)["profileID"], first["profileID"])
         self.now += 61
-        verify(separate, request(separate, "email", address, email), expect=409)
-        self.assertNotEqual(self.call("GET", "/me", separate)["mine"]["id"], first)
-        late = "e"*72
-        code = request(late, "phone", number, sms)
-        self.now += 301
-        verify(late, code, expect=403)
-
-        fresh = "f"*72
-        verify(fresh, request(fresh, "email", "new@example.test", email))
-        result = self.call("PUT", "/registration", fresh, dict(profile, username="email_first"))
-        self.assertNotEqual(result["mine"]["id"], first)
-        self.assertEqual(self.call("GET", "/account", fresh)["linked"], ["email"])
-
-        self.now += 61
-        for device, intent, contact in [("1"*72, "signIn", "not-registered@example.test"),
-                                        ("2"*72, "register", address),
-                                        ("3"*72, "signIn", "new@example.test")]:
-            self.call("POST", "/account/start", device, {"kind":"email","contact":contact,"intent":intent})
-            verify(device, email.call_args.args[1], expect=200 if device == "3"*72 else 409)
-            status = self.call("GET", "/registration", device)
-            if device == "3"*72:
-                self.assertEqual(status["profileID"], result["mine"]["id"])
-            else:
-                self.assertTrue(status["required"])
-                self.assertFalse(status["verified"])
-
-    def test_password_policy_mfa_and_restricted_reset(self):
-        self.enterContext(patch.dict(os.environ, {"RIDER_SMS_RU_API_ID":"test",
-                         "RIDER_SMTP_HOST":"localhost", "RIDER_SMTP_FROM":"rider@example.test"}))
-        email = self.enterContext(patch.object(rider_discovery, "deliver_email"))
-        sms = self.enterContext(patch.object(rider_discovery, "deliver"))
-        address, phone = "rider@example.test", "+12025550105"
-        password, new_password = "summer wind over the lagoon", "ride by the warm shoreline"
-
-        def code(device, *, contact=address, kind="email", intent="auto", expect=200):
-            self.call("POST", "/account/start", device, {"kind":kind,"contact":contact,"intent":intent})
-            pin = (email if kind == "email" else sms).call_args.args[1]
-            return self.call("POST", "/account/verify", device, {"code":pin}, expect=expect)
-
-        code(self.me)
-        code(self.me, contact=phone, kind="phone")
-        body = dict(name="Local Rider", username="password_rider", totals=self.totals, password=password)
-        owner = self.call("PUT", "/registration", self.me, body)["mine"]["id"]
-        self.assertTrue(self.call("GET", "/account", self.me)["passwordEnabled"])
-
-        def login(device, *, secret=password, kind="email", contact=address, expect=200, **extra):
-            return self.call("POST", "/account/password-login", device, dict(
-                kind=kind, contact=contact, password=secret, **extra), expect=expect)
-
-        login(self.audience, secret="bad password", expect=403)
-        self.assertEqual(login(self.audience, kind="phone", contact=phone), {"step":"complete"})
-        self.assertEqual(self.call("GET", "/me", self.audience)["mine"]["id"], owner)
-        policy = dict(currentPassword=password, passwordEnabled=True, emailEnabled=False, smsEnabled=False, mfa=True)
-        self.call("POST", "/account/security", self.me, dict(policy,currentPassword="wrong"), expect=403)
-        self.call("POST", "/account/security", self.me, dict(policy,passwordEnabled=False), expect=409)
-        self.call("POST", "/account/security", self.me, dict(policy,passwordEnabled=False,mfa=False), expect=409)
-        self.call("POST", "/account/security", self.me, policy)
-        self.now += 61
-        other = "c"*72
-        code(other, intent="signIn", expect=409)
-        self.assertTrue(self.call("GET", "/registration", other)["required"])
-        self.now += 61
-        code(other, intent="reset", expect=409)
-        self.now += 3600
-        self.assertEqual(login(other, kind="phone", contact=phone), {"step":"emailRequired"})
-        login(other, kind="phone", contact=phone, secondEmail="someone@example.test", expect=403)
-        self.assertEqual(login(other, kind="phone", contact=phone, secondEmail=address), {"step":"codeRequired"})
-        self.assertTrue(self.call("GET", "/registration", other)["required"])
-        pin = email.call_args.args[1]
-        self.call("POST", "/account/verify", other, {"code":pin})
-        self.call("POST", "/account/verify", other, {"code":pin}, expect=403)
-        self.assertEqual(self.call("GET", "/me", other)["mine"]["id"], owner)
-
-        self.call("POST", "/account/security", self.me, dict(policy,mfa=False))
-        self.now += 61
-        recovering = "d"*72
-        self.assertEqual(code(recovering, intent="reset"), {"resetReady":True})
-        self.assertTrue(self.call("GET", "/registration", recovering)["required"])
-        self.call("POST", "/account/password-reset", recovering, {"password":new_password})
-        self.call("POST", "/account/password-reset", recovering, {"password":new_password}, expect=403)
-        old_device = "e"*72
-        login(old_device, expect=403)
-        self.assertEqual(login(old_device, secret=new_password), {"step":"complete"})
-        self.assertEqual(self.call("GET", "/me", old_device)["mine"]["id"], owner)
+        self.publish("c"*72, "other_rider")
+        verify("c"*72, request("c"*72, address, "link"), 409)
 
     def test_demo_alert_delivery_and_preferences(self):
         recipient = self.publish(self.me, "recipient")["mine"]["id"]
