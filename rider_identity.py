@@ -1,6 +1,8 @@
 """First-party login challenges for native Apple and Telegram OpenID Connect."""
 import base64
+import gzip
 import hashlib
+import io
 import hmac
 import json
 import os
@@ -10,7 +12,7 @@ import time
 from functools import lru_cache
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 import rider_discovery as accounts
 
@@ -50,11 +52,30 @@ def callback(query, respond):
                          ("Location","rider-telegram-login://complete?"+urlencode(params)),("Content-Length","0")])
     return [b""]
 
-@lru_cache(maxsize=2)
-def signing_keys(provider):
+class NoProviderRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def provider_json(request):
+    with build_opener(NoProviderRedirect).open(request, timeout=8) as response:
+        raw = response.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("provider response too large")
+        if response.headers.get("Content-Encoding", "").lower() == "gzip":
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("provider response too large")
+        return json.loads(raw)
+
+
+@lru_cache(maxsize=4)
+def signing_keys(provider, minute):
     import jwt
     uri = TELEGRAM+"/.well-known/jwks.json" if provider=="telegram" else APPLE+"/auth/keys"
-    return jwt.PyJWKClient(uri, timeout=6)
+    return jwt.PyJWKSet.from_dict(provider_json(Request(uri))).keys
+
 
 def subject(provider, raw, nonce, verifier):
     import jwt
@@ -67,16 +88,19 @@ def subject(provider, raw, nonce, verifier):
         payload = urlencode(dict(grant_type="authorization_code",code=code,code_verifier=verifier,
                                  client_id=client,redirect_uri=os.environ["RIDER_TELEGRAM_CALLBACK"])).encode()
         basic = base64.b64encode((client+":"+os.environ["RIDER_TELEGRAM_CLIENT_SECRET"]).encode()).decode()
-        with urlopen(Request(TELEGRAM+"/token",data=payload,headers={"Authorization":"Basic "+basic}),timeout=6) as r:
-            token = json.loads(r.read(32769))["id_token"]
+        token = provider_json(Request(TELEGRAM+"/token", data=payload, headers={"Authorization":"Basic "+basic}))["id_token"]
     else:
         token = raw.get("token")
     if not isinstance(token,str) or not 0 < len(token) <= 16384:
         raise ValueError("token")
     try:
-        if jwt.get_unverified_header(token).get("alg") != "RS256":
+        header = jwt.get_unverified_header(token)
+        if header.get("alg") != "RS256" or not isinstance(header.get("kid"), str):
             raise ValueError("signature algorithm")
-        key = signing_keys(provider).get_signing_key_from_jwt(token)
+        key = next((k for k in signing_keys(provider, int(time.monotonic() // 60))
+                    if k.key_id == header["kid"] and k.key_type == "RSA" and k.public_key_use in ("sig", None)), None)
+        if key is None:
+            raise ValueError("signing key")
         claims = jwt.decode(token,key.key,algorithms=["RS256"],audience=client,issuer=issuer,
                             options={"require":["iss","sub","aud","iat","exp","nonce"]})
     except jwt.PyJWTError as error:
@@ -126,7 +150,7 @@ def handle(db, device, path, raw, ip):
     db.commit()
     try:
         sub = subject(provider,raw,nonce,verifier)
-    except (ValueError,KeyError,TypeError,URLError,OSError):
+    except (ValueError,KeyError,TypeError,URLError,OSError,EOFError):
         return "403 Forbidden",{"error":"identity could not be verified"}
     db.execute("BEGIN IMMEDIATE")
     if current_owner()!=owner:
