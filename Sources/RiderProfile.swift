@@ -122,6 +122,11 @@ enum RiderCommunity {
 
     static var usesLANTrust: Bool { lanTrust != nil }
 
+    static func hasPublicProfile() async throws -> Bool {
+        guard let profile = try await request("me").mine?.profile else { return false }
+        return profile.publicProfile ?? true
+    }
+
     private static let networkSession: URLSession = {
         guard let lanTrust else { return .shared }
         let configuration = URLSessionConfiguration.ephemeral

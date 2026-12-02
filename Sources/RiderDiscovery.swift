@@ -271,8 +271,7 @@ private struct RiderPeopleView: View {
         inviteError = nil
         defer { checkingInvite = false }
         do {
-            let profile = try await RiderCommunity.request("me").mine?.profile
-            guard let profile, profile.publicProfile ?? true else {
+            guard try await RiderCommunity.hasPublicProfile() else {
                 inviteError = "Включи «Публичный профиль» в настройках Райдер, чтобы поделиться ссылкой."
                 return
             }

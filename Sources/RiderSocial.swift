@@ -2625,7 +2625,7 @@ struct RiderThreadView: View {
                 try JSONEncoder().encode(queued).write(to: file, options: [.atomic, .completeFileProtection])
                 pending = queued
             } catch {
-                error = "Не удалось сохранить вложение для отправки. Попробуй ещё раз."
+                self.error = "Не удалось сохранить вложение для отправки. Попробуй ещё раз."
                 return
             }
         }
@@ -2647,7 +2647,7 @@ struct RiderThreadView: View {
                 messageRevision += 1
                 if upload != nil, let file {
                     do { try removePendingFile(file) }
-                    catch { error = "Сообщение отправлено. Не удалось очистить локальную очередь." }
+                    catch { self.error = "Сообщение отправлено. Не удалось очистить локальную очередь." }
                     pending = nil
                 }
                 draftID = UUID()
@@ -2672,7 +2672,7 @@ struct RiderThreadView: View {
             attachment = queued.attachment
             error = "В очереди есть сообщение с вложением."
         } catch {
-            error = "Не удалось прочитать локальную очередь вложений."
+            self.error = "Не удалось прочитать локальную очередь вложений."
         }
     }
 
@@ -2691,7 +2691,7 @@ struct RiderThreadView: View {
             draftID = UUID()
             error = nil
         } catch {
-            error = "Не удалось очистить локальную очередь. Попробуй ещё раз."
+            self.error = "Не удалось очистить локальную очередь. Попробуй ещё раз."
         }
     }
     @MainActor private func attachPhoto() async {
