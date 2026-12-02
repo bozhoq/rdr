@@ -615,17 +615,17 @@ import FoundationXML
         let restored = try store.history()[0]
         check(restored.setup?.spot == "Тестовый спот" && restored.setup?.placement == .waist, "Setup persists and trims")
         check(restored.gpsMetrics?.accepted == 5 && restored.review?.notes == "notes", "Independent edits preserve fields")
-        let interrupted = SessionSummary(startedAt: origin, gpsEnabledAtStart: true, batteryAtStartPercent: 70)
-        let interruptedLog = try store.makeLog(for: interrupted)
-        try interruptedLog.writeStart(interrupted, systemVersion: "test")
+        let interruptedSession = SessionSummary(startedAt: origin, gpsEnabledAtStart: true, batteryAtStartPercent: 70)
+        let interruptedLog = try store.makeLog(for: interruptedSession)
+        try interruptedLog.writeStart(interruptedSession, systemVersion: "test")
         try interruptedLog.append("location", point(0, lon: 0))
         try interruptedLog.append("location", point(1, lon: 0.0001))
-        try interruptedLog.checkpoint(interrupted)
+        try interruptedLog.checkpoint(interruptedSession)
         interruptedLog.close()
-        let interruptedURL = store.logURL(for: interrupted.id)
+        let interruptedURL = store.logURL(for: interruptedSession.id)
         let interruptedMetadata = interruptedURL.deletingLastPathComponent().appendingPathComponent("summary.json")
         try Data("incomplete".utf8).write(to: interruptedMetadata)
-        let recovered = try store.history().first { $0.id == interrupted.id }
+        let recovered = try store.history().first { $0.id == interruptedSession.id }
         check(recovered?.status == .interrupted && recovered?.durationSeconds == 1 &&
               recovered?.gpsMetrics?.accepted == 2 && (recovered?.gpsMetrics?.distanceMeters ?? 0) > 10,
               "Saved GPS and the same session ID are recovered from the journal")
