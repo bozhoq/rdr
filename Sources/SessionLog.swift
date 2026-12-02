@@ -72,6 +72,7 @@ struct SessionSummary: Codable, Identifiable {
     let batteryAtStartPercent: Int?
     var status: Status = .recording
     var durationSeconds = 0.0
+    var checkpointLogBytes: UInt64?
     var motion = MotionMetrics()
     var locationCount = 0
     var distanceMeters: Double?
@@ -101,9 +102,17 @@ struct SessionSummary: Codable, Identifiable {
 
     func liveEstimate(for event: JumpCandidate) -> LiveJumpEstimate? {
         guard let version = jumpAnalysis?.detectorVersion else { return nil }
-        guard let estimate = liveJumpEstimates?[SessionReview.key(for: event, version: version)] else { return nil }
+        guard var estimate = liveJumpEstimates?[SessionReview.key(for: event, version: version)] else { return nil }
         let label = review?.label(for: event, version: version)
         guard label != .otherMovement else { return nil }
+        if let meters = estimate.distanceMeters {
+            let seconds = estimate.reportedAirtime ?? event.unloadingSeconds
+            if !meters.isFinite || !seconds.isFinite || meters < 1 || meters > seconds * 60 + 0.01 {
+                estimate.distanceMeters = nil
+                estimate.distanceFromSpeed = nil
+                estimate.distanceIssue = .lowAccuracy
+            }
+        }
         if handSimulationTest == true { return estimate }
         if estimate.isPhoneToss == true { return label == .bodyJump ? nil : estimate }
         return label == .phoneToss ? nil : estimate
@@ -376,23 +385,45 @@ final class SessionStore {
         }
     }
 
-    func history() throws -> [SessionSummary] {
+    func history(excluding recordingID: UUID? = nil) throws -> [SessionSummary] {
         guard files.fileExists(atPath: root.path) else { return [] }
         let directories = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
         return directories.compactMap { directory -> SessionSummary? in
-            guard let data = try? Data(contentsOf: directory.appendingPathComponent("summary.json")),
-                  var summary = try? decoder.decode(SessionSummary.self, from: data),
-                  directory.lastPathComponent == summary.id.uuidString else { return nil }
-            if summary.status == .recording { summary.status = .interrupted }
-            return summary
+            guard let id = UUID(uuidString: directory.lastPathComponent), id != recordingID else { return nil }
+            let metadata = directory.appendingPathComponent("summary.json")
+            let stored = (try? Data(contentsOf: metadata))
+                .flatMap { try? decoder.decode(SessionSummary.self, from: $0) }
+                .flatMap { $0.id == id ? $0 : nil }
+            if let stored, stored.status != .recording { return stored }
+            if let recovered = try? SessionLog.recover(from: logURL(for: id), id: id, checkpoint: stored) {
+                try? writeSummary(recovered, to: metadata)
+                return recovered
+            }
+            var fallback = stored
+            fallback?.status = .interrupted
+            return fallback
         }
         .sorted { $0.startedAt > $1.startedAt }
     }
 
     func logURL(for id: UUID) -> URL {
         directory(for: id).appendingPathComponent("session-\(id.uuidString).jsonl")
+    }
+
+    func importSavedSessions(from source: SessionStore) throws {
+        guard root != source.root else { return }
+        let sessions = try source.history()
+        guard !sessions.isEmpty else { return }
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        var failure: Error?
+        for session in sessions {
+            // moveItem keeps the source if a destination already exists with this ID.
+            do { try files.moveItem(at: source.directory(for: session.id), to: directory(for: session.id)) }
+            catch { if failure == nil { failure = error } }
+        }
+        if let failure { throw failure }
     }
 
     func saveAnalysis(_ analysis: JumpAnalysis, for id: UUID) throws {
@@ -435,6 +466,10 @@ final class SessionStore {
         var summary = try decoder.decode(SessionSummary.self, from: Data(contentsOf: url))
         guard summary.id == id else { throw CocoaError(.fileReadCorruptFile) }
         try change(&summary)
+        try writeSummary(summary, to: url)
+    }
+
+    private func writeSummary(_ summary: SessionSummary, to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .millisecondsSince1970
         try encoder.encode(summary).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -466,6 +501,79 @@ final class SessionLog {
         let session: SessionSummary
     }
 
+    private struct RecoveryEntry<Value: Decodable>: Decodable { let data: Value }
+    private struct RecoveryStart: Decodable { let session: SessionSummary }
+    private struct RecoveryHeader: Decodable { let type: String }
+
+    static func recover(from url: URL, id: UUID, checkpoint: SessionSummary?) throws -> SessionSummary? {
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        if var checkpoint, let offset = checkpoint.checkpointLogBytes, offset == (try input.seekToEnd()) {
+            checkpoint.status = .interrupted
+            return checkpoint
+        }
+        try input.seek(toOffset: 0)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        var data = Data()
+        var recovered = checkpoint
+        var finished: SessionSummary?
+        var route = RouteFilter()
+        var motion = MotionMetrics()
+        var locationCount = 0
+        var lastRecordedElapsed = 0.0
+
+        while finished == nil, let chunk = try input.read(upToCount: 65_536), !chunk.isEmpty {
+            data.append(chunk)
+            while let newline = data.firstIndex(of: 0x0A) {
+                let line = Data(data[..<newline])
+                data.removeSubrange(...newline)
+                guard let header = try? decoder.decode(RecoveryHeader.self, from: line) else {
+                    route.breakContinuity()
+                    continue
+                }
+                if header.type == "start", recovered == nil,
+                   let start = try? decoder.decode(RecoveryEntry<RecoveryStart>.self, from: line).data.session,
+                   start.id == id {
+                    recovered = start
+                }
+                guard let session = recovered else { continue }
+                switch header.type {
+                case "end":
+                    if let end = try? decoder.decode(RecoveryEntry<SessionSummary>.self, from: line).data,
+                       end.id == id, end.status != .recording { finished = end }
+                case "motion":
+                    if let sample = try? decoder.decode(RecoveryEntry<MotionSample>.self, from: line).data {
+                        let time = sample.elapsedSinceFirstSampleSeconds
+                        if time.isFinite, time >= 0, time > (motion.lastElapsedSeconds ?? -1) { motion.add(time) }
+                    }
+                case "location":
+                    if let sample = try? decoder.decode(RecoveryEntry<LocationSample>.self, from: line).data {
+                        locationCount += 1
+                        if route.accept(sample, notBefore: session.startedAt) != nil {
+                            lastRecordedElapsed = max(lastRecordedElapsed, sample.timestamp.timeIntervalSince(session.startedAt))
+                        }
+                    }
+                case "event": route.breakContinuity()
+                default: break
+                }
+            }
+            if data.count > 1_048_576 { throw CocoaError(.fileReadCorruptFile) }
+        }
+        if let finished { return finished }
+        guard var session = recovered else { return nil }
+        session.status = .interrupted
+        session.durationSeconds = max(session.durationSeconds, lastRecordedElapsed, motion.lastElapsedSeconds ?? 0)
+        if motion.count > session.motion.count { session.motion = motion }
+        if locationCount > session.locationCount {
+            session.locationCount = locationCount
+            session.gpsMetrics = route.metrics
+            session.distanceMeters = route.metrics.accepted > 0 ? route.metrics.distanceMeters : nil
+            session.maxSpeedMetersPerSecond = route.metrics.maxSpeedMetersPerSecond
+        }
+        return session
+    }
+
     private let metadataURL: URL
     private let handle: FileHandle
     private let encoder = JSONEncoder()
@@ -493,8 +601,11 @@ final class SessionLog {
         if !buffer.isEmpty {
             try handle.write(contentsOf: buffer)
             buffer.removeAll(keepingCapacity: true)
+            try handle.synchronize()
         }
-        try encoder.encode(summary).write(
+        var checkpoint = summary
+        checkpoint.checkpointLogBytes = try handle.offset()
+        try encoder.encode(checkpoint).write(
             to: metadataURL,
             options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )

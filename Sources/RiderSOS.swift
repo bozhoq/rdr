@@ -92,6 +92,7 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
         let acceptedByAPNs: Int
         let inApp: Int?
         let seenInApp: Int?
+        let openedInApp: Int?
         let pending: Int
         let location: RiderSOSFix?
         let responders: [Responder]?
@@ -106,9 +107,13 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
             if closed == true { return "Сигнал завершён" }
             if !active { return "Время оповещения истекло" }
             if recipients == 0 { return "Сигнал принят. Нет доступных райдеров поблизости." }
-            if let inApp, inApp > 0 { return "SOS в Rider · получено \(seenInApp ?? 0) из \(inApp)" }
+            if let responders, !responders.isEmpty { return "Откликнулись: \(responders.count)" }
+            if let openedInApp, openedInApp > 0 { return "Открыли сигнал: \(openedInApp)" }
+            if let seenInApp, seenInApp > 0 { return "Rider получил сигнал на \(seenInApp) устройствах" }
+            if let inApp, inApp > 0 { return "Сигнал принят сервером · ждём получения в Rider" }
             if pending > 0 { return "Сигнал принят сервером · адресатов \(recipients)" }
-            return "Apple приняла \(acceptedByAPNs) из \(recipients) уведомлений"
+            if acceptedByAPNs > 0 { return "Apple приняла \(acceptedByAPNs) из \(recipients) уведомлений" }
+            return "Сервер принял сигнал. Получение райдерами пока не подтверждено."
         }
     }
 
@@ -154,6 +159,7 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     }
 
     @Published private(set) var available = false
+    @Published private(set) var foregroundMode = false
     @Published private(set) var receiverStatus: String?
     @Published private(set) var receiverConfirmedAt: Date?
     @Published var inbox: Inbox?
@@ -162,9 +168,12 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     @Published private(set) var outgoingFix: RiderSOSFix?
     @Published private(set) var outgoingPhase: OutgoingPhase?
     @Published private(set) var outgoingMessage: String?
+    @Published private(set) var outgoingConnectionLost = false
     @Published private(set) var replyNotice: ReplyNotice?
     private var outgoingID: UUID?
     private var pendingOutgoingID = UUID()
+    private var mayRetryOutgoing = false
+    private var pendingDeadline: TimeInterval?
     private var outgoingTask: Task<Void, Never>?
     private var replyNoticeTask: Task<Void, Never>?
     private var token: String?
@@ -180,15 +189,17 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
                                 options: AVAudioSession.CategoryOptions)?
     private let registeredKey = "rider.sos.registered"
 
+    var hasPushRegistration: Bool { token != nil }
+
     func open(_ selected: UUID? = nil) {
         inbox = Inbox(selected: selected)
     }
 
-    var hasOutgoing: Bool { outgoingReceipt?.active ?? (outgoingID != nil) }
+    var hasOutgoing: Bool { outgoingReceipt?.active ?? (outgoingID != nil && !mayRetryOutgoing) }
 
     func openReceipt(_ id: UUID) {
         if outgoingID != id {
-            guard !hasOutgoing, outgoingPhase == nil else {
+            guard outgoingID == nil, !hasOutgoing, outgoingPhase == nil else {
                 showingOutgoing = true
                 return
             }
@@ -203,10 +214,11 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     func startOutgoing(name: String, equipment: String?, recorder: SessionRecorder) {
         restoreOutgoingTracking()
         showingOutgoing = true
-        guard !hasOutgoing, outgoingPhase == nil else { return }
+        let retrying = outgoingID == pendingOutgoingID && outgoingReceipt == nil && mayRetryOutgoing
+        guard outgoingPhase == nil, !hasOutgoing || retrying else { return }
         outgoingReceipt = nil
-        outgoingID = nil
         outgoingMessage = nil
+        outgoingConnectionLost = false
         outgoingFix = RiderSOSFix(recorder.usableFix)
         guard RiderCommunity.endpoint != nil else {
             outgoingMessage = "Подключи сервер Rider, чтобы отправить SOS."
@@ -231,9 +243,17 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
                 }
             }
 
-            guard let fix = outgoingFix, !Task.isCancelled else {
+            guard let fix = outgoingFix, dateIsFresh(fix), !Task.isCancelled else {
                 if !Task.isCancelled { outgoingMessage = "Для SOS нужна свежая точная GPS-позиция." }
                 return
+            }
+            outgoingID = id
+            mayRetryOutgoing = false
+            let expiration = Date().timeIntervalSince1970 + 900
+            pendingDeadline = expiration
+            if let key = outgoingStorageKey {
+                let saved: [String: Any] = ["id": id.uuidString, "expiration": expiration, "pending": true]
+                UserDefaults.standard.set(saved, forKey: key)
             }
             outgoingPhase = .sending
             let sent: Receipt?
@@ -245,10 +265,10 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
             }
             guard !Task.isCancelled else { return }
             if let sent {
-                pendingOutgoingID = UUID()
                 acceptOutgoing(sent, notify: true)
             } else {
-                outgoingMessage = "Сервер не подтвердил SOS. Проверь связь и снова проведи ползунок."
+                outgoingConnectionLost = true
+                outgoingMessage = "Сервер ещё не подтвердил SOS. Rider проверяет, был ли принят сигнал."
             }
         }
     }
@@ -269,7 +289,10 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
                 acceptOutgoing(closed, notify: false)
                 dismissReplyNotice()
             } catch {
-                if !Task.isCancelled { outgoingMessage = "Не удалось завершить SOS. Проверь связь." }
+                if !Task.isCancelled {
+                    outgoingConnectionLost = true
+                    outgoingMessage = "Сервер не подтвердил завершение SOS. Rider проверяет статус."
+                }
             }
         }
     }
@@ -287,13 +310,20 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
             acceptOutgoing(updated, notify: outgoingReceipt != nil)
         } catch RiderCommunity.Rejection.notFound {
             guard !Task.isCancelled, outgoingID == id, outgoingPhase == nil else { return }
-            outgoingID = nil
-            outgoingReceipt = nil
-            if let key = outgoingStorageKey { UserDefaults.standard.removeObject(forKey: key) }
-            outgoingMessage = "Сигнал SOS недоступен."
+            outgoingConnectionLost = false
+            if id == pendingOutgoingID && outgoingReceipt == nil {
+                mayRetryOutgoing = true
+                outgoingMessage = "Сервер пока не видит SOS. Можешь повторить отправку тем же ползунком."
+            } else {
+                outgoingID = nil
+                outgoingReceipt = nil
+                if let key = outgoingStorageKey { UserDefaults.standard.removeObject(forKey: key) }
+                outgoingMessage = "Сигнал SOS недоступен."
+            }
         } catch {
             guard !Task.isCancelled, outgoingID == id, outgoingPhase == nil else { return }
-            outgoingMessage = "Проверяем связь с сервером. Новые отклики появятся здесь."
+            outgoingConnectionLost = true
+            outgoingMessage = "Связь с сервером потеряна. Статус будет обновлён после восстановления связи."
         }
     }
 
@@ -309,15 +339,33 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     }
 
     private func restoreOutgoingTracking() {
+        let now = Date().timeIntervalSince1970
+        if outgoingPhase == nil, outgoingID == pendingOutgoingID, let pendingDeadline, pendingDeadline <= now {
+            outgoingID = nil
+            pendingOutgoingID = UUID()
+            self.pendingDeadline = nil
+            mayRetryOutgoing = false
+            outgoingConnectionLost = false
+            outgoingMessage = "Истёк срок проверки SOS. Отправь новый сигнал, если помощь всё ещё нужна."
+            if let key = outgoingStorageKey { UserDefaults.standard.removeObject(forKey: key) }
+        }
         guard outgoingID == nil, outgoingPhase == nil, let key = outgoingStorageKey,
               let saved = UserDefaults.standard.dictionary(forKey: key),
-              let expiration = saved["expiration"] as? TimeInterval, expiration > Date().timeIntervalSince1970,
+              let expiration = saved["expiration"] as? TimeInterval, expiration > now,
               let id = (saved["id"] as? String).flatMap(UUID.init(uuidString:)) else { return }
         outgoingID = id
+        if saved["pending"] as? Bool == true {
+            pendingOutgoingID = id
+            pendingDeadline = expiration
+        }
     }
 
     private func acceptOutgoing(_ updated: Receipt, notify: Bool) {
         let knownResponders = Set(outgoingReceipt?.responders?.map(\.id) ?? [])
+        if updated.id == pendingOutgoingID { pendingOutgoingID = UUID() }
+        pendingDeadline = nil
+        mayRetryOutgoing = false
+        outgoingConnectionLost = false
         outgoingID = updated.active ? updated.id : nil
         outgoingReceipt = updated
         outgoingFix = updated.location
@@ -329,7 +377,7 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
                 UserDefaults.standard.removeObject(forKey: key)
             }
         }
-        guard notify, updated.active, RiderCommunity.usesLANTrust || token == nil else { return }
+        guard notify, updated.active, foregroundMode || token == nil else { return }
         let newResponders = (updated.responders ?? []).filter { !knownResponders.contains($0.id) }
         guard let first = newResponders.first else { return }
         let names = newResponders.map(\.name).joined(separator: ", ")
@@ -361,13 +409,26 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
 
     func refreshAuthorization(prompt: Bool = false) async {
         guard RiderCommunity.endpoint != nil, !requestingPermission else { return }
+        requestingPermission = true
+        defer { requestingPermission = false }
         if RiderCommunity.usesLANTrust {
+            foregroundMode = true
+        } else if let status: [String: Bool] = try? await RiderCommunity.decode("sos/status") {
+            let requested = status["foreground"] == true
+            if foregroundMode != requested {
+                foregroundMode = requested
+                lastUpdate = .distantPast
+                receiverConfirmedAt = nil
+            }
+        }
+        if foregroundMode {
             available = true
+            if receiverConfirmedAt == nil {
+                receiverStatus = "Тестовый приём SOS работает, пока Rider открыт."
+            }
             uploadLocationIfNeeded()
             return
         }
-        requestingPermission = true
-        defer { requestingPermission = false }
         let center = UNUserNotificationCenter.current()
         var status = await center.notificationSettings().authorizationStatus
         if status == .notDetermined && prompt {
@@ -410,8 +471,8 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     }
 
     func registrationFailed() {
-        guard available else { return }
-        receiverStatus = "iOS не разрешила push для этой установки Rider."
+        guard available, !foregroundMode else { return }
+        receiverStatus = "Для push SOS нужна сборка Rider с разрешением Apple Push Notifications."
     }
 
     func observeLocation(_ fix: CLLocation) {
@@ -432,7 +493,7 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     }
 
     private func uploadLocationIfNeeded() {
-        let lan = RiderCommunity.usesLANTrust
+        let lan = foregroundMode
         guard RiderAlertKind.sos.enabled, available, RiderCommunity.endpoint != nil, lan || token != nil, let latestFix,
               dateIsFresh(latestFix), receiverTask == nil,
               Date().timeIntervalSince(lastUpdate) >= (lan ? 14 : 50) else { return }
@@ -444,8 +505,10 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
                 let result: ReceiverStatus = try await RiderCommunity.decode(lan ? "sos/foreground" : "sos/receiver",
                                                                               method: "PUT", body: body)
                 if available && !Task.isCancelled {
-                    receiverConfirmedAt = result.enabled ? Date() : nil
-                    receiverStatus = result.enabled ? "Геопозиция обновлена. Принимаешь SOS рядом." : "Входящие SOS рядом выключены."
+                    receiverConfirmedAt = result.enabled ? Date(timeIntervalSince1970: latestFix.capturedAt) : nil
+                    receiverStatus = result.enabled
+                        ? (lan ? "SOS рядом принимается, пока Rider открыт." : "Геопозиция обновлена. Принимаешь SOS рядом.")
+                        : "Входящие SOS рядом выключены."
                     if !result.enabled { lastUpdate = .distantPast }
                 }
             } catch {
@@ -499,6 +562,7 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
 
     func resetAccount() {
         receiverTask?.cancel()
+        foregroundMode = false
         announcedForeground.removeAll()
         soundedForeground.removeAll()
         receiverStatus = nil
@@ -511,6 +575,9 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
         outgoingTask = nil
         outgoingID = nil
         pendingOutgoingID = UUID()
+        pendingDeadline = nil
+        mayRetryOutgoing = false
+        outgoingConnectionLost = false
         outgoingReceipt = nil
         outgoingFix = nil
         outgoingPhase = nil
@@ -521,7 +588,7 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     }
 
     func pollForeground() async {
-        guard RiderCommunity.usesLANTrust, RiderAlertKind.sos.enabled else { return }
+        guard foregroundMode, RiderAlertKind.sos.enabled else { return }
         uploadLocationIfNeeded()
         await receiverTask?.value
         guard !Task.isCancelled, let items = try? await alerts(), !Task.isCancelled, RiderAlertKind.sos.enabled else { return }
@@ -625,6 +692,11 @@ final class RiderSOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
     func alerts() async throws -> [Alert] {
         try await RiderCommunity.decode("sos/inbox")
     }
+
+    func markOpened(_ id: UUID) async throws {
+        let _: [String: Bool] = try await RiderCommunity.decode("sos/\(id.uuidString.lowercased())/opened",
+                                                               method: "PUT")
+    }
 }
 
 struct RiderSOSStatusButton: View {
@@ -636,7 +708,7 @@ struct RiderSOSStatusButton: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 5)) { context in
             let isLive = receiveSOS && service.available && recorder.usableFix != nil &&
-                service.receiverConfirmedAt.map { context.date.timeIntervalSince($0) < 120 } == true
+                service.receiverConfirmedAt.map { context.date.timeIntervalSince($0) < 90 } == true
             Button { showing = true } label: {
                 Image(systemName: "sos.circle.fill")
                     .font(.system(size: 27, weight: .semibold))
@@ -691,7 +763,7 @@ private struct RiderSOSSettingsPanel: View {
                                     }
                                 }
                             }
-                            if !RiderCommunity.usesLANTrust && !service.available {
+                            if !service.foregroundMode && !service.available {
                                 Button("Разрешить уведомления") {
                                     Task {
                                         await service.refreshAuthorization(prompt: true)
@@ -708,8 +780,8 @@ private struct RiderSOSSettingsPanel: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Во время каталки проведи ползунок SOS, чтобы отправить координаты райдерам рядом.")
                         Text("Приём сигналов в радиусе 1,5 км работает с точной геопозицией. Если получишь сигнал, открой карту и нажми «Отозваться», чтобы сообщить автору.")
-                        if RiderCommunity.usesLANTrust {
-                            Text("В локальной версии для приёма сигналов Rider должен быть открыт.")
+                        if service.foregroundMode {
+                            Text("В тестовом режиме для приёма сигналов держи Rider открытым и экран разблокированным.")
                         }
                         Text("При непосредственной опасности обратись в экстренные службы. SOS в Rider оповещает других райдеров.")
                     }.font(.subheadline)
@@ -872,7 +944,7 @@ struct RiderSOSOutgoing: View {
                     if service.outgoingReceipt?.active == true {
                         Button("Завершить SOS", role: .destructive) { confirmClose = true }
                             .buttonStyle(.bordered).disabled(service.outgoingPhase != nil)
-                        if !RiderCommunity.usesLANTrust && !service.available {
+                        if !service.foregroundMode && !service.available {
                             Button("Разрешить уведомления об откликах") {
                                 Task { await service.refreshAuthorization(prompt: true) }
                             }
@@ -904,7 +976,8 @@ struct RiderSOSOutgoing: View {
         case (.locating, _): status = ("Определяем геопозицию", "location.fill")
         case (.sending, _): status = ("Отправляем SOS", "antenna.radiowaves.left.and.right")
         case (.closing, _): status = ("Завершаем SOS", "clock")
-        case (nil, true): status = ("Сигнал SOS активен", "sos.circle.fill")
+        case (nil, true):
+            status = (service.outgoingConnectionLost ? "Последний статус: SOS активен" : "Сигнал SOS активен", "sos.circle.fill")
         case (nil, false):
             let title = service.outgoingReceipt?.status ??
                 (service.outgoingMessage == nil ? "Загружаем сигнал SOS" : "Сигнал SOS не подтверждён")
@@ -1046,6 +1119,7 @@ struct RiderSOSInbox: View {
     @Environment(\.openURL) private var openURL
     let selected: UUID?
     @State private var alerts: [RiderSOSService.Alert] = []
+    @State private var opened: Set<UUID> = []
     @State private var error: String?
     @State private var loaded = false
     @State private var deciding = Set<UUID>()
@@ -1066,6 +1140,11 @@ struct RiderSOSInbox: View {
                 ForEach(alerts) { alert in
                     Section {
                         Text(alert.name).font(.headline)
+                            .task(id: alert.id) {
+                                guard opened.insert(alert.id).inserted else { return }
+                                do { try await RiderSOSService.shared.markOpened(alert.id) }
+                                catch { opened.remove(alert.id) }
+                            }
                         if let equipment = alert.equipment { LabeledContent("Комплект", value: equipment) }
                         if alert.decision == .accept {
                             Label("Ты откликнулся на SOS", systemImage: "checkmark.circle.fill")
@@ -1103,7 +1182,7 @@ struct RiderSOSInbox: View {
             .task {
                 repeat {
                     await load()
-                    guard RiderCommunity.usesLANTrust else { return }
+                    guard RiderSOSService.shared.foregroundMode else { return }
                     do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 } while !Task.isCancelled
             }

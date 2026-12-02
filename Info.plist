@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleURLTypes</key>
-    <array><dict><key>CFBundleURLSchemes</key><array><string>rider-telegram-login</string></array></dict></array>
+    <array><dict><key>CFBundleURLSchemes</key><array><string>rider-telegram-login</string><string>rider-profile</string></array></dict></array>
     <key>CFBundleDevelopmentRegion</key>
 	<string>ru</string>
 	<key>CFBundleDisplayName</key>
@@ -43,8 +43,6 @@
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
 	</array>
-	<key>NSContactsUsageDescription</key>
-	<string>Rider ищет знакомых по выбранным контактам, когда вы включаете поиск.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Rider использует камеру для фото, кружочков и историй по вашему запросу.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

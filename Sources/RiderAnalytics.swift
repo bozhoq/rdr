@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 private enum RideDimension: String, CaseIterable {
@@ -83,12 +84,402 @@ private struct RideFilter: Equatable {
 
     var count: Int { values.count + (period == .all ? 0 : 1) }
 
-    func apply(to rides: [RiderPublicRide], excluding axis: RideDimension? = nil) -> [RiderPublicRide] {
-        let cutoff = period.days.flatMap { Calendar.current.date(byAdding: .day, value: -$0, to: Date()) }
+    func apply(to rides: [RiderPublicRide], excluding axis: RideDimension? = nil, at date: Date = Date()) -> [RiderPublicRide] {
+        let cutoff = period.days.flatMap { Calendar.current.date(byAdding: .day, value: -$0, to: date) }
         return rides.filter { ride in
             (cutoff.map { ride.date >= $0 } ?? true) &&
                 values.allSatisfy { $0.key == axis || $0.key.key(ride) == $0.value }
         }
+    }
+}
+
+struct RiderPersonalAnalytics: View {
+    @ObservedObject var recorder: SessionRecorder
+    @State private var period = RideFilter.Period.all
+    @State private var section = Dashboard.overview
+    @State private var conditionsSpot: String?
+    @State private var conditionsKit: String?
+    @State private var gearSpot: String?
+    @State private var gearWind: String?
+    @ScaledMetric(relativeTo: .subheadline) private var tileWidth: CGFloat = 128
+    @State private var allRides: [RiderPublicRide] = []
+
+    private enum Dashboard: String, CaseIterable, Identifiable {
+        case overview = "Обзор", conditions = "Условия", gear = "Снаряжение"
+        var id: Self { self }
+    }
+
+    var body: some View {
+        let rides = RideFilter(period: period).apply(to: allRides)
+        ScrollView {
+            VStack(spacing: 14) {
+                periodPicker
+                RiderSections(options: Dashboard.allCases, selection: $section, compact: true) { entry in
+                    Text(entry.rawValue)
+                }
+                if rides.isEmpty {
+                    ContentUnavailableView("Нет каталок за этот период", systemImage: "chart.bar",
+                                           description: Text("Статистика появится после завершённой каталки."))
+                } else {
+                    switch section {
+                    case .overview: overview(rides)
+                    case .conditions: conditions(rides)
+                    case .gear: gear(rides)
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .background(RiderTheme.canvas.ignoresSafeArea())
+        .tint(RiderTheme.accent)
+        .navigationTitle("Личная статистика")
+        .navigationBarTitleDisplayMode(.inline)
+        .onReceive(recorder.$history) { allRides = RiderPublicRide.summaries(in: $0) }
+    }
+
+    private var periodPicker: some View {
+        HStack {
+            Label("Период", systemImage: "calendar")
+                .font(.subheadline.weight(.semibold))
+            Spacer(minLength: 3)
+            Picker("Период статистики", selection: $period) {
+                ForEach(RideFilter.Period.allCases) { period in Text(period.rawValue).tag(period) }
+            }.labelsHidden()
+        }.lagoonCard()
+    }
+
+    @ViewBuilder private func overview(_ rides: [RiderPublicRide]) -> some View {
+        let finished = Dictionary(recorder.history.filter { $0.status == .finished }.map { ($0.id, $0) },
+                                  uniquingKeysWith: { first, _ in first })
+        let sessions = rides.compactMap { finished[$0.id] }
+        let seconds = rides.reduce(0) { $0 + $1.seconds }
+        let jumps = rides.reduce(0) { $0 + $1.jumps }
+        let heights = sessions.flatMap { RiderPublicRide.measuredJumps(in: $0).compactMap(\.heightMeters) }
+        let distances = sessions.compactMap { session -> Double? in
+            let value = session.gpsMetrics.flatMap { $0.accepted >= 2 ? $0.distanceMeters : nil }
+                ?? (session.gpsMetrics == nil && session.locationCount >= 2 ? session.distanceMeters : nil)
+            return value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        }
+        VStack(alignment: .leading, spacing: 13) {
+            Label("На воде", systemImage: "water.waves").font(.headline).accessibilityAddTraits(.isHeader)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: tileWidth), spacing: 9)], spacing: 9) {
+                tile("Каталки", value: rides.count.formatted(), icon: "calendar")
+                tile("Время записи", value: durationText(seconds), icon: "clock")
+                tile("Прыжки с замером", value: jumps.formatted(), icon: "arrow.up.right")
+                tile("Медиана прыжков", value: metric(rideMedian(heights), unit: "м"), icon: "chart.bar.xaxis")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(15)
+        .background {
+            RoundedRectangle(cornerRadius: 20)
+                .fill(LinearGradient(colors: [RiderTheme.accent.opacity(0.21), RiderTheme.surface],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+        }
+        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(RiderTheme.border).allowsHitTesting(false) }
+
+        RiderPersonalTrend(rides: rides)
+
+        analyticsPanel("Личные рекорды", icon: "trophy") {
+            if rides.contains(where: { $0.height != nil || $0.airtime != nil || $0.distance != nil }) {
+                record("Высота", icon: "arrow.up", unit: "м", field: \.height, in: rides, sessions: sessions)
+                record("Зависание", icon: "stopwatch", unit: "с", field: \.airtime, in: rides, sessions: sessions)
+                record("Дистанция прыжка", icon: "ruler", unit: "м", field: \.distance, in: rides, sessions: sessions)
+            } else {
+                Text("Рекорды появятся после первого замеренного прыжка.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        analyticsPanel("Маршрут и темп", icon: "point.topleft.down.to.point.bottomright.curvepath") {
+            LabeledContent("Путь по GPS", value: metric(distances.isEmpty ? nil : distances.reduce(0, +) / 1_000, unit: "км"))
+            if !distances.isEmpty {
+                Text("Маршрут записан в \(distances.count) из \(rides.count) каталок.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            LabeledContent("Прыжков за час записи",
+                           value: (Double(jumps) * 3600 / seconds).formatted(.number.precision(.fractionLength(0...1))))
+            LabeledContent("Средняя длительность", value: durationText(seconds / Double(rides.count)))
+        }
+    }
+
+    @ViewBuilder private func conditions(_ rides: [RiderPublicRide]) -> some View {
+        let known = rides.filter { $0.windMS != nil || $0.windDirection != nil }
+        let spots = options(.spot, in: known)
+        if spots.isEmpty {
+            analyticsPanel("Ветер на споте", icon: "wind") {
+                Text("Укажи спот и ветер в каталке, чтобы сравнить результаты по условиям.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        } else {
+            let spot = conditionsSpot.flatMap { spots.contains($0) ? $0 : nil }
+                ?? options(.spot, in: known, byFrequency: true).first
+            let atSpot = known.filter { RideDimension.spot.key($0) == spot }
+            let kits = options(.kit, in: atSpot)
+            let kit = conditionsKit.flatMap { kits.contains($0) ? $0 : nil }
+            let sample = atSpot.filter { kit == nil || RideDimension.kit.key($0) == kit }
+            analyticsPanel("Условия каталки", icon: "wind") {
+                comparisonPicker("Спот", choices: spots, selection: Binding(
+                    get: { spot }, set: { conditionsSpot = $0; conditionsKit = nil }
+                ))
+                if !kits.isEmpty {
+                    comparisonPicker("Комплект", choices: kits, selection: Binding(get: { kit }, set: { conditionsKit = $0 }),
+                                     all: "Все комплекты")
+                }
+                Text("Каталки с ветром · \(sample.count)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            analyticsPanel("Направление и сила вместе", icon: "location.north.line") {
+                RiderConditionMatches(rides: sample)
+            }
+            analyticsPanel("По направлениям", icon: "safari") {
+                RiderWindDirectionResults(rides: sample, personal: true)
+            }
+            analyticsPanel("По скорости ветра", icon: "wind") { RideWindComparison(rides: sample) }
+        }
+    }
+
+    @ViewBuilder private func gear(_ rides: [RiderPublicRide]) -> some View {
+        let equipped = rides.filter { RideDimension.kite.key($0) != nil || RideDimension.board.key($0) != nil }
+        let spots = options(.spot, in: equipped)
+        let spot = gearSpot.flatMap { spots.contains($0) ? $0 : nil }
+        let atSpot = equipped.filter { spot == nil || RideDimension.spot.key($0) == spot }
+        let winds = options(.wind, in: atSpot)
+        let wind = gearWind.flatMap { winds.contains($0) ? $0 : nil }
+        let sample = atSpot.filter { wind == nil || RideDimension.wind.key($0) == wind }
+        analyticsPanel("Комплекты", icon: "sailboat") {
+            if !spots.isEmpty {
+                comparisonPicker("Спот", choices: spots, selection: Binding(get: { spot }, set: { gearSpot = $0; gearWind = nil }),
+                                 all: "Все споты")
+            }
+            if !winds.isEmpty {
+                comparisonPicker("Ветер", choices: winds, selection: Binding(get: { wind }, set: { gearWind = $0 }),
+                                 all: "Любой ветер")
+            }
+            RiderKitComparison(rides: sample)
+        }
+        analyticsPanel("Где больше наката", icon: "mappin.and.ellipse") {
+            RideBars(rides: rides, by: .spot, measure: .hours)
+        }
+    }
+
+    private func tile(_ label: String, value: String, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Image(systemName: icon).foregroundStyle(RiderTheme.accent).accessibilityHidden(true)
+            Text(value).font(.title3.weight(.bold)).monospacedDigit()
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
+        .padding(10)
+        .background(RiderTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func record(_ title: String, icon: String, unit: String, field: KeyPath<RiderPublicRide, Double?>,
+                                     in rides: [RiderPublicRide], sessions: [SessionSummary]) -> some View {
+        let results = rides.compactMap { ride in ride[keyPath: field].map { (ride, $0) } }
+        if let (ride, result) = results.max(by: { $0.1 < $1.1 }), let session = sessions.first(where: { $0.id == ride.id }) {
+            NavigationLink {
+                SessionDetail(recorder: recorder, originalSession: session)
+            } label: {
+                HStack {
+                    Image(systemName: icon).foregroundStyle(RiderTheme.accent).frame(width: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title).font(.subheadline.weight(.semibold))
+                        Text([ride.spot, ride.date.formatted(date: .abbreviated, time: .omitted)].compactMap { $0 }
+                            .filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(metric(result, unit: unit)).font(.subheadline.weight(.bold)).monospacedDigit()
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
+    }
+
+    private func options(_ axis: RideDimension, in rides: [RiderPublicRide], byFrequency: Bool = false) -> [String] {
+        let counts = Dictionary(grouping: rides.compactMap { axis.key($0) }, by: { $0 }).mapValues(\.count)
+        return counts.keys.sorted { a, b in
+            if byFrequency && counts[a] != counts[b] { return counts[a, default: 0] > counts[b, default: 0] }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+    }
+
+    private func comparisonPicker(_ title: String, choices: [String], selection: Binding<String?>, all: String? = nil) -> some View {
+        Picker(title, selection: selection) {
+            if let all { Text(all).tag(nil as String?) }
+            ForEach(choices, id: \.self) { Text($0).tag(Optional($0)) }
+        }.pickerStyle(.menu).frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private func analyticsPanel<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+        Label(title, systemImage: icon).font(.headline).accessibilityAddTraits(.isHeader)
+        content()
+    }.lagoonCard()
+}
+
+private func rideMedian(_ values: [Double]) -> Double? {
+    guard !values.isEmpty else { return nil }
+    let sorted = values.sorted()
+    let middle = sorted.count / 2
+    return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+}
+
+private struct RiderPersonalTrend: View {
+    let rides: [RiderPublicRide]
+    @State private var measure = Measure.height
+
+    private enum Measure: String, CaseIterable, Identifiable {
+        case height = "Высота", jumps = "Прыжки", hours = "Часы"
+        var id: Self { self }
+
+        func value(in rides: [RiderPublicRide]) -> Double? {
+            switch self {
+            case .height: return rideMedian(rides.compactMap(\.height))
+            case .jumps: return RideMeasure.jumps.value(in: rides)
+            case .hours: return RideMeasure.hours.value(in: rides)
+            }
+        }
+    }
+
+    private struct Month: Identifiable {
+        let id: Date
+        let value: Double
+        let rides: Int
+    }
+
+    var body: some View {
+        let calendar = Calendar.current
+        let grouped = Dictionary(grouping: rides) { calendar.dateInterval(of: .month, for: $0.date)?.start ?? $0.date }
+        let months = grouped.keys.sorted()
+        let cutoff = months.last.flatMap { calendar.date(byAdding: .month, value: -11, to: $0) }
+        let points = months.filter { month in cutoff.map { month >= $0 } ?? true }.compactMap { month -> Month? in
+            let sample = grouped[month] ?? []
+            guard let value = measure.value(in: sample) else { return nil }
+            let included = measure == .height ? sample.filter { $0.height != nil }.count : sample.count
+            return Month(id: month, value: value, rides: included)
+        }
+        analyticsPanel("Динамика по месяцам", icon: "chart.line.uptrend.xyaxis") {
+            Picker("Показатель", selection: $measure) {
+                ForEach(Measure.allCases) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            if points.isEmpty {
+                Text("За этот период пока нет замеров высоты.").font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                Chart(points) { point in
+                    BarMark(x: .value("Месяц", point.id, unit: .month), y: .value(measure.rawValue, point.value))
+                        .foregroundStyle(RiderTheme.accent.gradient)
+                        .cornerRadius(4)
+                        .accessibilityLabel(point.id.formatted(.dateTime.month(.wide).year()))
+                        .accessibilityValue("\(point.value.formatted(.number.precision(.fractionLength(0...1)))) · каталок \(point.rides)")
+                }
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 4)) {
+                        AxisGridLine()
+                        AxisValueLabel(format: .dateTime.month(.abbreviated))
+                    }
+                }
+                .frame(height: 154)
+                if measure == .height {
+                    Text("Медиана лучших прыжков каждой каталки, в метрах.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+private struct RiderConditionMatches: View {
+    let rides: [RiderPublicRide]
+    @State private var expanded = false
+
+    private struct Conditions: Hashable {
+        let direction: String
+        let band: RideWindBand
+    }
+
+    private struct Row: Identifiable {
+        let id: Conditions
+        let rides: Int
+        let best: Double?
+        let typical: Double?
+    }
+
+    var body: some View {
+        let pairs = rides.compactMap { ride -> (Conditions, RiderPublicRide)? in
+            let direction = SpotForecast.compass(ride.windDirection)
+            guard direction != "—", let band = ride.windMS.flatMap(RideWindBand.init) else { return nil }
+            return (Conditions(direction: direction, band: band), ride)
+        }
+        let rows = Dictionary(grouping: pairs, by: { $0.0 }).map { key, values in
+            let heights = values.compactMap { $0.1.height }
+            return Row(id: key, rides: values.count, best: heights.max(),
+                       typical: heights.count >= 3 ? rideMedian(heights) : nil)
+        }.sorted { a, b in
+            if a.typical != b.typical { return (a.typical ?? 0) > (b.typical ?? 0) }
+            if a.rides != b.rides { return a.rides > b.rides }
+            if a.id.band != b.id.band { return a.id.band < b.id.band }
+            return a.id.direction < b.id.direction
+        }
+        if rows.isEmpty {
+            Text("Для сравнения нужны каталки с указанными направлением и силой ветра.")
+                .font(.subheadline).foregroundStyle(.secondary)
+        } else {
+            ForEach(expanded ? rows : Array(rows.prefix(4))) { row in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(row.id.direction) · \(row.id.band.title)")
+                        .font(.subheadline.weight(.bold)).foregroundStyle(RiderTheme.accent)
+                    Text("Каталок \(row.rides) · рекорд \(metric(row.best, unit: "м"))")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let typical = row.typical {
+                        Text("Типичный максимум \(metric(typical, unit: "м"))").font(.subheadline.monospacedDigit())
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(9)
+                .background(RiderTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+            }
+            if rows.count > 4 {
+                Button(expanded ? "Свернуть сочетания" : "Все сочетания · \(rows.count)") { expanded.toggle() }
+                    .font(.subheadline)
+            }
+            Text("Типичный максимум — медиана лучших прыжков, когда есть хотя бы три каталки с замером.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct RiderKitComparison: View {
+    let rides: [RiderPublicRide]
+    @State private var by = RideDimension.kit
+    @State private var measure = RideMeasure.hours
+
+    var body: some View {
+        if rides.isEmpty {
+            Text("Добавь снаряжение к завершённой каталке, чтобы сравнить результаты.")
+                .font(.subheadline).foregroundStyle(.secondary)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack { grouping; measurement }
+                VStack(alignment: .leading) { grouping; measurement }
+            }.pickerStyle(.menu)
+            RideBars(rides: rides, by: by, measure: measure)
+        }
+    }
+
+    private var grouping: some View {
+        Picker("Группировка", selection: $by) {
+            ForEach([RideDimension.kit, .kite, .board], id: \.self) { Text($0.rawValue).tag($0) }
+        }.labelsHidden()
+    }
+
+    private var measurement: some View {
+        Picker("Показатель", selection: $measure) {
+            ForEach([RideMeasure.hours, .count, .jumps, .mean, .best, .hang, .distance], id: \.self) { Text($0.rawValue).tag($0) }
+        }.labelsHidden()
     }
 }
 
@@ -234,6 +625,7 @@ private struct SpotWindAnalytics: View {
 
 struct RiderWindDirectionResults: View {
     let rides: [RiderPublicRide]
+    var personal = false
     private static let directions = (0..<8).map { SpotForecast.compass(Double($0 * 45)) }
 
     private var byDirection: [String: [RiderPublicRide]] {
@@ -276,7 +668,14 @@ struct RiderWindDirectionResults: View {
 
     @ViewBuilder private func heights(_ rides: [RiderPublicRide]) -> some View {
         Text("Лучший \(height(.best, in: rides))")
-        Text("Средняя высота \(height(.mean, in: rides))").foregroundStyle(.secondary)
+        if personal {
+            let bests = rides.compactMap(\.height)
+            if bests.count >= 3 {
+                Text("Типичный максимум \(metric(rideMedian(bests), unit: "м"))").foregroundStyle(.secondary)
+            }
+        } else {
+            Text("Средняя высота \(height(.mean, in: rides))").foregroundStyle(.secondary)
+        }
     }
 
     private func height(_ measure: RideMeasure, in rides: [RiderPublicRide]) -> String {

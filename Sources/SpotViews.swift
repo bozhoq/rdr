@@ -14,6 +14,7 @@ struct SpotsView: View {
     @State private var pendingDelete: RiderSpot?
     @State private var favoriteForecasts: FavoriteForecasts?
     @State private var forecastRefresh = 0
+    @State private var query = ""
 
     private struct FavoriteForecasts {
         let target: [RiderSpot]
@@ -29,25 +30,28 @@ struct SpotsView: View {
 
     var body: some View {
         let request = ForecastRequest(spots: favorites, revision: forecastRefresh)
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return List {
-            TimelineView(.everyMinute) { context in
-                let day = SpotForecast.RankingDay.forEveningSwitch(at: context.date)
-                NavigationLink {
-                    BestSpotsToday(recorder: recorder, goToRecording: goToRecording)
-                } label: { Label(day.title, systemImage: "wind") }
-            }
-            if !favorites.isEmpty {
-                Section("Ближайшее окно в избранном") {
-                    let values = favoriteForecasts.flatMap { $0.target == request.spots ? $0.values : nil }
-                    FavoriteWindRow(forecasts: values, recorder: recorder, goToRecording: goToRecording)
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Спот, регион или страна", text: $query)
+                    .autocorrectionDisabled()
+                if !query.isEmpty {
+                    Button("Очистить поиск", systemImage: "xmark.circle.fill") { query = "" }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
             }
-            Section("Избранные споты") {
-                if favorites.isEmpty { Text("Нажмите звезду в карточке спота").foregroundStyle(.secondary) }
-                ForEach(favorites) { spot in spotRow(spot) }
+            if !search.isEmpty {
+                let matches = recorder.spots.filter { $0.matchesSearch(search) }
+                Section("Найденные споты") {
+                    if matches.isEmpty { Text("Споты не найдены").foregroundStyle(.secondary) }
+                    ForEach(matches) { spot in spotRow(spot, showArea: true) }
+                }
+            } else {
+                browse(request: request)
             }
-            SpotGroups(spots: recorder.spots, add: { adding = true }) { spot in spotRow(spot) }
         }
+        .scrollDismissesKeyboard(.interactively)
         .scrollContentBackground(.hidden)
         .background(RiderTheme.canvas.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
@@ -67,10 +71,37 @@ struct SpotsView: View {
         } message: { spot in Text(spot.name + ". Записанные сессии сохранятся.") }
     }
 
-    private func spotRow(_ spot: RiderSpot) -> some View {
+    @ViewBuilder private func browse(request: ForecastRequest) -> some View {
+        TimelineView(.everyMinute) { context in
+            let day = SpotForecast.RankingDay.forEveningSwitch(at: context.date)
+            NavigationLink {
+                BestSpotsToday(recorder: recorder, goToRecording: goToRecording)
+            } label: { Label(day.title, systemImage: "wind") }
+        }
+        if !favorites.isEmpty {
+            Section("Ближайшее окно в избранном") {
+                let values = favoriteForecasts.flatMap { $0.target == request.spots ? $0.values : nil }
+                FavoriteWindRow(forecasts: values, recorder: recorder, goToRecording: goToRecording)
+            }
+        }
+        Section("Избранные споты") {
+            if favorites.isEmpty { Text("Нажмите звезду в карточке спота").foregroundStyle(.secondary) }
+            ForEach(favorites) { spot in spotRow(spot) }
+        }
+        SpotGroups(spots: recorder.spots, add: { adding = true }) { spot in spotRow(spot) }
+    }
+
+    private func spotRow(_ spot: RiderSpot, showArea: Bool = false) -> some View {
         NavigationLink {
             SpotDetailView(recorder: recorder, original: spot, goToRecording: goToRecording)
-        } label: { Text(spot.name) }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(spot.name)
+                if showArea && !spot.areaLabel.isEmpty {
+                    Text(spot.areaLabel).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
         .swipeActions(allowsFullSwipe: false) {
             if spot.region == nil {
                 Button("Удалить", role: .destructive) { pendingDelete = spot }
@@ -181,10 +212,23 @@ private struct SpotGroups<Row: View>: View {
             if mine.isEmpty { Text("Пока нет личных спотов").foregroundStyle(.secondary) }
             ForEach(mine) { row($0) }
         }
-        let regions = Dictionary(grouping: spots.filter { $0.region != nil }, by: { $0.region ?? "" })
-        ForEach(regions.keys.sorted(), id: \.self) { region in
+        let countries = Dictionary(grouping: spots.filter { $0.region != nil }, by: { $0.catalogueCountry ?? "RU" })
+        Section("Споты по странам") {
+            ForEach(countries.keys.sorted(by: { RiderSpot.countryName($0) < RiderSpot.countryName($1) }), id: \.self) { country in
+                DisclosureGroup(RiderSpot.countryName(country)) {
+                    regions(in: countries[country] ?? [])
+                }
+            }
+        }.listRowBackground(RiderTheme.surface)
+    }
+
+    private func regions(in country: [RiderSpot]) -> some View {
+        let regions = Dictionary(grouping: country, by: { $0.region ?? "" })
+        return ForEach(regions.keys.sorted(), id: \.self) { region in
             DisclosureGroup(region) {
-                let areas = Dictionary(grouping: regions[region] ?? [], by: { $0.locality ?? "Другие споты" })
+                let places = regions[region] ?? []
+                ForEach(places.filter { $0.locality == nil }) { row($0) }
+                let areas = Dictionary(grouping: places.filter { $0.locality != nil }, by: { $0.locality ?? "" })
                 ForEach(areas.keys.sorted(), id: \.self) { area in
                     let places = areas[area] ?? []
                     if places.count == 1, let only = places.first, only.name.caseInsensitiveCompare(area) == .orderedSame {
@@ -196,7 +240,7 @@ private struct SpotGroups<Row: View>: View {
                     }
                 }
             }
-        }.listRowBackground(RiderTheme.surface)
+        }
     }
 }
 
@@ -210,10 +254,7 @@ struct SpotChoice: View {
     private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var matches: [RiderSpot] {
-        spots.filter { spot in
-            [spot.name, spot.region ?? "", spot.locality ?? ""]
-                .contains { $0.replacingOccurrences(of: "ё", with: "е").localizedCaseInsensitiveContains(query.replacingOccurrences(of: "ё", with: "е")) }
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        spots.filter { $0.matchesSearch(query) }
     }
 
     var body: some View {
@@ -229,7 +270,7 @@ struct SpotChoice: View {
                             Button { setup.selectSpot(spot); dismiss() } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(spot.name)
-                                    if let region = spot.region { Text(region).font(.caption).foregroundStyle(.secondary) }
+                                    if !spot.areaLabel.isEmpty { Text(spot.areaLabel).font(.caption).foregroundStyle(.secondary) }
                                 }
                             }
                         }
@@ -299,6 +340,8 @@ struct SpotEditor: View {
         }
         candidate.accessPoints = original?.accessPoints
         candidate.region = original?.region
+        candidate.countryCode = original?.countryCode
+        candidate.internationalName = original?.internationalName
         candidate.locality = original?.locality
         candidate.areaOnly = original?.areaOnly
         candidate.source = original?.source
@@ -424,8 +467,15 @@ private struct SpotDetailView: View {
     private var titleCard: some View {
         VStack(alignment: .leading, spacing: 13) {
             Text(spot.name).font(.largeTitle.bold())
+            if !spot.areaLabel.isEmpty { Text(spot.areaLabel).foregroundStyle(.secondary) }
+            if spot.countryCode != nil {
+                Text("Точка на карте приблизительная. Перед выездом уточни место старта и местные правила.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if spot.areaOnly == true { Text("Ориентир района. Точка старта пока не уточнена.").font(.footnote) }
-            if let source = spot.source { Link("Источник координат", destination: source).font(.footnote) }
+            if let source = spot.source {
+                Link(spot.countryCode == nil ? "Источник координат" : "О споте и регионе", destination: source).font(.footnote)
+            }
             SpotRouteButton(spot: spot, fullWidth: true)
                 .buttonStyle(.borderedProminent).tint(RiderTheme.action)
             Button {
@@ -580,6 +630,7 @@ private struct BestSpotsToday: View {
     @State private var radiusOrigin: CLLocation?
     @State private var editingRadius = false
     @State private var radiusDraft = ""
+    @State private var country = ""
     @State private var region = ""
     @State private var revision = 0
     @State private var completed: SearchResult?
@@ -598,7 +649,7 @@ private struct BestSpotsToday: View {
     }
 
     private enum SearchArea: Equatable {
-        case region(String)
+        case region(country: String, name: String)
         case radius(SpotForecast.SearchRadius, latitude: Double, longitude: Double)
     }
 
@@ -614,6 +665,7 @@ private struct BestSpotsToday: View {
         let rankings: [SpotForecast.Ranking]
         let checked: Int
         let total: Int
+        let timezone: TimeZone?
     }
 
     private var radius: SpotForecast.SearchRadius? {
@@ -625,28 +677,50 @@ private struct BestSpotsToday: View {
             guard recorder.locationAuthorized, let fix = radiusOrigin else { return nil }
             return .radius(radius, latitude: fix.coordinate.latitude, longitude: fix.coordinate.longitude)
         }
-        return region.isEmpty ? nil : .region(region)
+        return region.isEmpty || activeCountry.isEmpty ? nil : .region(country: activeCountry, name: region)
     }
 
-    private var regions: [String] { Set(recorder.spots.compactMap(\.region)).sorted() }
+    private var countries: [String] {
+        Set(recorder.spots.filter { $0.region != nil }.compactMap(\.catalogueCountry))
+            .sorted { RiderSpot.countryName($0) < RiderSpot.countryName($1) }
+    }
+    private var activeCountry: String {
+        if countries.contains(country) { return country }
+        return countries.contains("RU") ? "RU" : countries.first ?? ""
+    }
+    private var regions: [String] {
+        Set(recorder.spots.filter { $0.catalogueCountry == activeCountry }.compactMap(\.region)).sorted()
+    }
 
     var body: some View {
         TimelineView(.everyMinute) { context in
-            rankingList(now: context.date, day: SpotForecast.RankingDay.forEveningSwitch(at: context.date))
+            rankingList(now: context.date)
         }
     }
 
-    private func rankingList(now: Date, day: SpotForecast.RankingDay) -> some View {
-        let search = Search(area: searchArea, revision: revision, day: day, dayStart: Calendar.current.startOfDay(for: now))
+    private func rankingList(now: Date) -> some View {
+        var calendar = Calendar.current
+        if radius == nil, let completed, completed.search.area == searchArea, let timezone = completed.timezone {
+            calendar.timeZone = timezone
+        }
+        let day = SpotForecast.RankingDay.forEveningSwitch(at: now, calendar: calendar)
+        let search = Search(area: searchArea, revision: revision, day: day, dayStart: calendar.startOfDay(for: now))
         let result = completed.flatMap { $0.search == search ? $0 : nil }
         let origin = routeOrigin(at: now)
-        let windows = day.visibleWindows(at: now)
+        let windows = day.visibleWindows(at: now, calendar: calendar)
         let visibleResults = (result?.rankings ?? []).filter { windows.contains($0.window) }
         let batch = TravelBatch(timestamp: origin?.timestamp, spots: routeTargets(for: visibleResults))
         return List {
             if let radius {
                 LabeledContent("Радиус по прямой", value: radiusLabel(radius))
             } else {
+                Picker("Страна", selection: Binding(get: { activeCountry }, set: { selected in
+                    country = selected
+                    region = ""
+                })) {
+                    if countries.isEmpty { Text("Нет стран").tag("") }
+                    ForEach(countries, id: \.self) { Text(RiderSpot.countryName($0)).tag($0) }
+                }
                 Picker("Регион", selection: $region) {
                     Text("Выберите регион").tag("")
                     ForEach(regions, id: \.self) { Text($0).tag($0) }
@@ -741,12 +815,18 @@ private struct BestSpotsToday: View {
         }
         .task(id: recorder.previewFix?.timestamp) {
             guard region.isEmpty, let fix = recorder.usableFix else { return }
+            let chosenCountry = country
             let mark = try? await CLGeocoder().reverseGeocodeLocation(fix, preferredLocale: Locale(identifier: "ru_RU")).first
-            guard !Task.isCancelled, region.isEmpty else { return }
+            guard !Task.isCancelled, chosenCountry == country, region.isEmpty else { return }
+            if chosenCountry.isEmpty, let code = mark?.isoCountryCode, countries.contains(code) { country = code }
             let names = [mark?.administrativeArea, mark?.locality].compactMap { $0?.lowercased() }
-            if let match = regions.first(where: { r in names.contains { $0.contains(r.lowercased()) } }) {
+            if mark?.isoCountryCode == activeCountry,
+               let match = regions.first(where: { r in names.contains { $0.contains(r.lowercased()) } }) {
                 region = match
-            } else if let nearby = nearbyRegion(fix, within: 80000) { region = nearby }
+            } else if let nearby = nearbySpot(fix, within: 80000, country: country.isEmpty ? nil : country) {
+                country = nearby.catalogueCountry ?? activeCountry
+                region = nearby.region ?? ""
+            }
         }
         .task(id: search) { await compare(search, relativeTo: now) }
     }
@@ -958,11 +1038,11 @@ private struct BestSpotsToday: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func nearbyRegion(_ fix: CLLocation, within radius: Double) -> String? {
-        recorder.spots.compactMap { spot -> (String, Double)? in
-            guard let name = spot.region else { return nil }
+    private func nearbySpot(_ fix: CLLocation, within radius: Double, country: String?) -> RiderSpot? {
+        recorder.spots.compactMap { spot -> (RiderSpot, Double)? in
+            guard spot.region != nil, country == nil || spot.catalogueCountry == country else { return nil }
             let meters = fix.distance(from: CLLocation(latitude: spot.latitude, longitude: spot.longitude))
-            return meters <= radius ? (name, meters) : nil
+            return meters <= radius ? (spot, meters) : nil
         }.min(by: { $0.1 < $1.1 })?.0
     }
 
@@ -970,10 +1050,13 @@ private struct BestSpotsToday: View {
         guard let area = search.area else { return }
         let candidates: [RiderSpot]
         switch area {
-        case .region(let region):
+        case .region(let country, let region):
             candidates = recorder.spots.filter { spot in
-                if let name = spot.region { return name == region }
-                return nearbyRegion(CLLocation(latitude: spot.latitude, longitude: spot.longitude), within: 30000) == region
+                if let name = spot.region { return name == region && spot.catalogueCountry == country }
+                return nearbySpot(CLLocation(latitude: spot.latitude, longitude: spot.longitude),
+                                  within: 30000, country: nil).map {
+                    $0.region == region && $0.catalogueCountry == country
+                } ?? false
             }
         case .radius(let radius, let latitude, let longitude):
             let origin = CLLocation(latitude: latitude, longitude: longitude)
@@ -986,7 +1069,8 @@ private struct BestSpotsToday: View {
         guard !Task.isCancelled else { return }
         completed = SearchResult(search: search,
                                  rankings: SpotForecast.rankings(for: search.day, relativeTo: now, forecasts: forecasts),
-                                 checked: forecasts.count, total: candidates.count)
+                                 checked: forecasts.count, total: candidates.count,
+                                 timezone: forecasts.first.flatMap { TimeZone(identifier: $0.1.timezone) })
     }
 }
 

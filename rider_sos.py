@@ -11,7 +11,7 @@ from contextlib import closing
 from uuid import UUID
 
 RADIUS_METERS = 1500
-FIX_MAX_AGE = 300
+FIX_MAX_AGE = 90
 VISIBLE_SECONDS = 900
 PUSH_SECONDS = 120
 
@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS sos_outbox (
 );
 CREATE INDEX IF NOT EXISTS sos_outbox_receiver ON sos_outbox(receiver);
 CREATE TABLE IF NOT EXISTS sos_foreground_seen (
+    incident TEXT NOT NULL, receiver TEXT NOT NULL, PRIMARY KEY(incident,receiver),
+    FOREIGN KEY(incident,receiver) REFERENCES sos_outbox(incident,receiver) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS sos_opened (
     incident TEXT NOT NULL, receiver TEXT NOT NULL, PRIMARY KEY(incident,receiver),
     FOREIGN KEY(incident,receiver) REFERENCES sos_outbox(incident,receiver) ON DELETE CASCADE
 );
@@ -111,6 +115,7 @@ def receipt(db, identifier):
                 pending=states.get("pending", 0) + states.get("sending", 0),
                 inApp=states.get("in_app", 0),
                 seenInApp=db.execute("SELECT count(*) FROM sos_foreground_seen WHERE incident=?", (identifier,)).fetchone()[0],
+                openedInApp=db.execute("SELECT count(*) FROM sos_opened WHERE incident=?", (identifier,)).fetchone()[0],
                 location=dict(latitude=latitude, longitude=longitude, accuracy=accuracy, capturedAt=created),
                 createdAt=created, closed=bool(db.execute("SELECT 1 FROM sos_closed WHERE incident=?", (identifier,)).fetchone()),
                 responders=[dict(id=owner, name=name, decidedAt=decided) for owner, name, decided in responses])
@@ -125,7 +130,7 @@ def handle(db, owner, path, method, body):
     now = time.time()
     lan = os.environ.get("RIDER_SOS_FOREGROUND") == "1"
     if (path, method) == ("/sos/status", "GET"):
-        return "200 OK", {"ready": lan or recent_heartbeat(db, now)}
+        return "200 OK", {"ready": lan or recent_heartbeat(db, now), "foreground": lan}
     if lan and (path, method) == ("/sos/foreground", "PUT"):
         latitude, longitude, _, captured = fix(body().get("location"), now)
         db.execute("BEGIN IMMEDIATE")
@@ -191,6 +196,17 @@ def handle(db, owner, path, method, body):
         found = db.execute("SELECT 1 FROM sos_incidents WHERE id=? AND owner=? AND created>=?",
                            (identifier, owner, now - VISIBLE_SECONDS)).fetchone()
         return ("200 OK", receipt(db, identifier)) if found else ("404 Not Found", {"error": "unknown SOS"})
+    if method == "PUT" and re.fullmatch(r"/sos/[0-9a-f-]{36}/opened", path):
+        identifier = str(UUID(path.split("/")[2]))
+        db.execute("BEGIN IMMEDIATE")
+        assigned = db.execute("""SELECT 1 FROM sos_outbox o JOIN sos_incidents i ON i.id=o.incident
+            WHERE o.incident=? AND o.receiver=? AND i.created>=?
+              AND NOT EXISTS(SELECT 1 FROM sos_closed WHERE incident=i.id)""",
+            (identifier,owner,now - VISIBLE_SECONDS)).fetchone()
+        if not assigned:
+            return "404 Not Found", {"error":"unknown SOS"}
+        db.execute("INSERT OR IGNORE INTO sos_opened VALUES (?,?)", (identifier,owner))
+        return "200 OK", {"opened":True}
     if method == "PUT" and re.fullmatch(r"/sos/[0-9a-f-]{36}/close", path):
         identifier = str(UUID(path.split("/")[2]))
         db.execute("BEGIN IMMEDIATE")
@@ -349,7 +365,7 @@ def worker():
 
         labels = {"message": "Новое сообщение", "follow": "Новый подписчик",
                   "reaction": "Шака", "comment": "Комментарий под постом",
-                  "reply": "Ответ на комментарий", "repost": "Репост"}
+                  "reply": "Ответ на комментарий", "repost": "Репост", "mention": "Тебя отметили в публикации"}
         def social_push(token, sequence, kind, name, prefs):
             alert = {"title": labels[kind]}
             if prefs.get("preview", True):

@@ -64,7 +64,7 @@ struct RiderPublicRide: Codable, Equatable, Identifiable {
             .filter {
                 $0.status == .finished && RiderTotals.isRide($0) && seen.insert($0.id).inserted
             }.map { session in
-                let jumps = RiderTotals.measuredJumps(in: session).filter { (0...100).contains($0.heightMeters ?? -1) }.prefix(10000)
+                let jumps = measuredJumps(in: session)
                 let setup = session.setup?.cleaned
                 let heights = jumps.compactMap(\.heightMeters)
                 let wind = session.wind.map { $0.knots * SessionWind.metersPerSecondPerKnot }
@@ -78,6 +78,10 @@ struct RiderPublicRide: Codable, Equatable, Identifiable {
                             windDirection: session.wind?.direction.flatMap { (0...360).contains($0) ? $0 : nil },
                             heightSum: heights.reduce(0, +))
             }
+    }
+
+    static func measuredJumps(in session: SessionSummary) -> ArraySlice<LiveJumpEstimate> {
+        RiderTotals.measuredJumps(in: session).filter { (0...100).contains($0.heightMeters ?? -1) }.prefix(10000)
     }
 }
 
@@ -835,11 +839,36 @@ struct RiderSpot: Codable, Identifiable, Hashable {
     let notes: String?
     let windyLink: URL?
     var region: String?
+    var countryCode: String?
+    var internationalName: String?
     var locality: String?
     var areaOnly: Bool?
     var source: URL?
     var mapLink: URL?
     var waterBearing: Int?
+
+    var catalogueCountry: String? { countryCode ?? (region == nil ? nil : "RU") }
+
+    static func countryName(_ code: String) -> String {
+        Locale(identifier: "ru_RU").localizedString(forRegionCode: code) ?? code
+    }
+
+    var areaLabel: String {
+        [catalogueCountry.map(Self.countryName), region].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    func matchesSearch(_ query: String) -> Bool {
+        guard !query.isEmpty else { return true }
+        func words(in text: String) -> [String] {
+            text.components(separatedBy: .alphanumerics.inverted).filter { !$0.isEmpty }
+        }
+        let names = [name, internationalName ?? "", areaLabel, locality ?? ""] + (accessPoints ?? []).map(\.name)
+        let combined = names.joined(separator: " ")
+        let parts = words(in: query)
+        return !parts.isEmpty && parts.allSatisfy {
+            combined.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+    }
 
     init?(id: UUID = UUID(), name: String, latitude: String, longitude: String, notes: String = "", windyLink: String = "", mapLink: URL? = nil) {
         let cleaned = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))
@@ -935,24 +964,35 @@ enum StarterSpots {
         let notes: String?
         let mapLink: String?
         let region: String?
+        let countryCode: String?
+        let internationalName: String?
         let locality: String?
         let areaOnly: Bool?
         let source: String?
     }
 
     static func load(from bundle: Bundle = .main) -> [RiderSpot] {
-        guard let list = bundle.object(forInfoDictionaryKey: infoKey) else { return [] }
-        return decode(list)
+        let local = bundle.object(forInfoDictionaryKey: infoKey).map { decode($0) } ?? []
+        guard let url = bundle.url(forResource: "WorldKiteSpots", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let world = try? JSONDecoder().decode([Entry].self, from: data) else { return local }
+        return local + spots(from: world)
     }
 
     static func decode(_ list: Any) -> [RiderSpot] {
         guard let data = try? PropertyListSerialization.data(fromPropertyList: list, format: .binary, options: 0),
               let entries = try? PropertyListDecoder().decode([Entry].self, from: data) else { return [] }
+        return spots(from: entries)
+    }
+
+    private static func spots(from entries: [Entry]) -> [RiderSpot] {
         return entries.compactMap { entry in
             var spot = RiderSpot(id: entry.id, name: entry.name, latitude: String(entry.latitude), longitude: String(entry.longitude),
                       notes: entry.notes ?? "", mapLink: entry.mapLink.flatMap { URL(string: $0) })
             spot?.accessPoints = entry.accessPoints
             spot?.region = entry.region
+            spot?.countryCode = entry.countryCode
+            spot?.internationalName = entry.internationalName
             spot?.locality = entry.locality
             spot?.areaOnly = entry.areaOnly
             spot?.source = entry.source.flatMap { URL(string: $0) }
@@ -968,6 +1008,8 @@ enum StarterSpots {
             var spot = old
             if let entry = byID[old.id] {
                 spot.region = entry.region
+                spot.countryCode = entry.countryCode
+                spot.internationalName = entry.internationalName
                 spot.locality = entry.locality
                 spot.areaOnly = entry.areaOnly
                 spot.source = entry.source
@@ -976,7 +1018,8 @@ enum StarterSpots {
         }
         for entry in catalogue where !result.contains(where: { spot in
             if entry.accessPoints != nil { return spot.id == entry.id }
-            return spot.id == entry.id || spot.name.caseInsensitiveCompare(entry.name) == .orderedSame ||
+            return spot.id == entry.id ||
+                (spot.catalogueCountry == entry.catalogueCountry && spot.name.caseInsensitiveCompare(entry.name) == .orderedSame) ||
                 (abs(spot.latitude - entry.latitude) < 0.0001 && abs(spot.longitude - entry.longitude) < 0.0001)
         }) {
             result.append(entry)
@@ -1636,9 +1679,22 @@ struct LiveJumpEstimate: Codable {
         guard let first = gps.lastIndex(where: { $0.sample.timestamp <= from }),
               let last = gps.firstIndex(where: { $0.sample.timestamp >= to }), first < last else { return nil }
         let fixes = gps[first...last]
+        guard fixes.allSatisfy({ fix in
+            (-90...90).contains(fix.sample.latitude) && (-180...180).contains(fix.sample.longitude) &&
+            (0...30).contains(fix.sample.horizontalAccuracyMeters)
+        }) else { return nil }
         for (a, b) in zip(fixes, fixes.dropFirst()) {
             let dt = b.sample.timestamp.timeIntervalSince(a.sample.timestamp)
             guard dt > 0, dt <= 2.2, a.segment == b.segment else { return nil }
+            let step = RouteFilter.distance(a.sample, b.sample)
+            guard step.isFinite, step <= 60 * dt else { return nil }
+            if let v0 = a.speed, let v1 = b.speed,
+               let e0 = a.sample.speedAccuracyMetersPerSecond, let e1 = b.sample.speedAccuracyMetersPerSecond,
+               (0...60).contains(v0), (0...60).contains(v1),
+               (0...3).contains(e0), (0...3).contains(e1) {
+                let positionError = a.sample.horizontalAccuracyMeters + b.sample.horizontalAccuracyMeters
+                if step - positionError > (max(v0 + e0, v1 + e1) + 5) * dt { return nil }
+            }
         }
         return fixes
     }
@@ -1659,7 +1715,7 @@ struct LiveJumpEstimate: Codable {
         let b = position(end, between: fixes[j - 1].sample, and: fixes[j].sample)
         let separation = RouteFilter.distance(a, b)
         let uncertainty = a.horizontalAccuracyMeters + b.horizontalAccuracyMeters
-        return separation >= 1 && uncertainty <= separation * 0.5 ? separation : nil
+        return separation >= 1 && separation <= 60 * (end - start) && uncertainty <= separation * 0.5 ? separation : nil
     }
 
     static func distanceIssue(start: Double, end: Double, gps: [RoutePoint], motionClock: Date?) -> DistanceIssue {

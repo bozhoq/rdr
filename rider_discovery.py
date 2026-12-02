@@ -1,4 +1,4 @@
-"""Rider directory, public spot recommendations and opt-in verified contact matching."""
+"""Rider directory, recommendations and sign-in by email code."""
 import hashlib
 import hmac
 import json
@@ -11,20 +11,13 @@ import ssl
 from email.message import EmailMessage
 import time
 import uuid
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS contact_phones(
- owner TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
- digest TEXT UNIQUE NOT NULL, discoverable INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS contact_challenges(
- owner TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
- digest TEXT NOT NULL, proof TEXT NOT NULL, expires INTEGER NOT NULL, attempts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS discovery_budget(bucket TEXT PRIMARY KEY, until_at INTEGER NOT NULL, used INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS discovery_key(id INTEGER PRIMARY KEY CHECK(id=1), value BLOB NOT NULL);
 """
-ALERT_KINDS = ("message","sos","comment","reply","follow","reaction","repost","sound","vibrate","preview")
+ALERT_KINDS = ("message","sos","comment","reply","follow","reaction","repost","mention","sound","vibrate","preview")
+POST_MENTION = re.compile(r"(?<![A-Za-z0-9_.+@])@([A-Za-z0-9_]{3,24})(?![A-Za-z0-9_])")
 SCHEMA += """
 CREATE TABLE IF NOT EXISTS rider_alert_settings(
  owner TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE, prefs TEXT NOT NULL);
@@ -70,6 +63,19 @@ END;
 """
 VISIBLE = """(e.kind='message' OR (EXISTS(SELECT 1 FROM public_profiles WHERE id=e.actor) AND
     (e.post IS NULL OR EXISTS(SELECT 1 FROM posts t JOIN public_profiles p ON p.id=t.owner WHERE t.id=e.post))))"""
+
+def post_mentions(db, author, post, caption):
+    handles = sorted({match.lower() for match in POST_MENTION.findall(caption)})
+    recipients = db.execute("""SELECT h.owner FROM handles h JOIN public_profiles p ON p.id=h.owner
+        WHERE h.owner<>? AND h.username IN (SELECT value FROM json_each(?))""",
+        (author,json.dumps(handles))).fetchall()
+    owners = json.dumps([row[0] for row in recipients])
+    key = "mention:" + post
+    db.execute("""DELETE FROM rider_alert_events WHERE event_key=?
+        AND owner NOT IN (SELECT value FROM json_each(?))""", (key,owners))
+    db.execute("""INSERT OR IGNORE INTO rider_alert_events(owner,event_key,kind,actor,post,created)
+        SELECT value,?,'mention',?,?,? FROM json_each(?)""", (key,author,post,time.time(),owners))
+
 
 def push_batch(db,send):
     now=time.time()
@@ -198,26 +204,12 @@ def directory(db, owner, raw, card):
     result["nearby"] = [card(*r) for r in nearby]
     return result
 
-def normalized(raw):
-    if not isinstance(raw,str) or not re.fullmatch(r"[+0-9() .-]{7,40}",raw):
-        raise ValueError()
-    digits=re.sub(r"[^0-9]","",raw)
-    if not raw.startswith("+"):
-        if len(digits)==11 and digits[0] in "78": digits="7"+digits[1:]
-        elif len(digits)==10: digits="7"+digits
-        else: raise ValueError()
-    if not re.fullmatch(r"[1-9][0-9]{7,14}",digits): raise ValueError()
-    return "+"+digits
-
 def secret_key(db):
     db.execute("INSERT OR IGNORE INTO discovery_key VALUES (1,?)",(secrets.token_bytes(32),))
     return db.execute("SELECT value FROM discovery_key WHERE id=1").fetchone()[0]
 
 def sealed(key, label):
     return hmac.new(key,label.encode(),hashlib.sha256).hexdigest()
-
-def digest_phone(key, phone):
-    return sealed(key, "phone:"+hashlib.sha256(phone.encode()).hexdigest())
 
 def spend(db, limits, now):
     db.execute("DELETE FROM discovery_budget WHERE until_at<=?",(now,))
@@ -228,13 +220,6 @@ def spend(db, limits, now):
         db.execute("""INSERT INTO discovery_budget VALUES(?,?,?) ON CONFLICT(bucket)
                       DO UPDATE SET used=used+excluded.used""",(bucket,now+window,cost))
     return True
-
-def deliver(phone, otp):
-    form=urlencode(dict(api_id=os.environ["RIDER_SMS_RU_API_ID"],to=phone[1:],
-                        msg="Rider: "+otp,json=1,ttl=5)).encode()
-    with urlopen(Request("https://sms.ru/sms/send",data=form),timeout=6) as reply:
-        data=json.load(reply)
-    if data.get("sms",{}).get(phone[1:],{}).get("status")!="OK": raise OSError("SMS not accepted")
 
 ACCOUNT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS login_contacts(
@@ -330,6 +315,8 @@ def complete_login(db, device, owner, kind, digest, intent, name="Райдер")
         doc = json.loads(row[0])
         if doc.get("onboardingPending"):
             doc["onboardingPending"] = False
+            doc["profileSetupPending"] = True
+            doc["publicProfile"] = True
             if doc.get("name") == "Райдер":
                 doc["name"] = name
             db.execute("UPDATE profiles SET document=? WHERE id=?", (json.dumps(doc),owner))
@@ -339,8 +326,8 @@ def complete_login(db, device, owner, kind, digest, intent, name="Райдер")
         while db.execute("SELECT 1 FROM handles WHERE username=?", (tag,)).fetchone():
             suffix += 1
             tag = f"rider_{owner[:12]}{suffix}"
-        doc = dict(name=name, username=tag, publicProfile=False, statsPublic=False, recordsPublic=False,
-                   onboardingPending=False, totals=dict(seconds=0, sessions=0, jumps=0))
+        doc = dict(name=name, username=tag, publicProfile=True, statsPublic=False, recordsPublic=False,
+                   onboardingPending=False, profileSetupPending=True, totals=dict(seconds=0, sessions=0, jumps=0))
         db.execute("INSERT INTO profiles VALUES (?,?)", (owner,json.dumps(doc)))
         db.execute("INSERT INTO handles VALUES (?,?)", (tag,owner))
     return "200 OK", {"verified":True}
@@ -420,7 +407,10 @@ def handle(db, owner, path, method, raw, ip, card):
             ORDER BY e.sequence DESC LIMIT 32""",(owner,))
         return "200 OK",[dict(id=i,kind=k,created=t,name=n) for i,k,t,n in rows]
     if (path,method)==("/people/preferences","PUT"):
-        if set(raw)!=set(ALERT_KINDS) or any(type(x) is not bool for x in raw.values()): raise ValueError()
+        required = set(ALERT_KINDS) - {"mention"}
+        if required - raw.keys() or raw.keys() - set(ALERT_KINDS) or any(type(x) is not bool for x in raw.values()):
+            raise ValueError()
+        raw = {"mention": True, **raw}
         if not db.execute("SELECT 1 FROM profiles WHERE id=?",(owner,)).fetchone():
             return "403 Forbidden",{"error":"membership required"}
         db.execute("INSERT OR REPLACE INTO rider_alert_settings VALUES(?,?)",(owner,json.dumps(raw)))
@@ -429,68 +419,4 @@ def handle(db, owner, path, method, raw, ip, card):
             db.execute("DELETE FROM sos_foreground WHERE owner=?",(owner,))
             db.execute("UPDATE sos_outbox SET status='failed' WHERE receiver=? AND status='pending'",(owner,))
         return "200 OK",{"saved":True}
-    db.execute("BEGIN IMMEDIATE")
-    if not db.execute("SELECT 1 FROM profiles WHERE id=?",(owner,)).fetchone():
-        return "403 Forbidden",{"error":"membership required"}
-    key=secret_key(db)
-    row=db.execute("SELECT discoverable FROM contact_phones WHERE owner=?",(owner,)).fetchone()
-    def status():
-        current=db.execute("SELECT discoverable FROM contact_phones WHERE owner=?",(owner,)).fetchone()
-        return {"verified":current is not None,"discoverable":bool(current and current[0]),
-                "smsAvailable":bool(os.environ.get("RIDER_SMS_RU_API_ID"))}
-    if (path,method)==("/people/phone","GET"): return "200 OK",status()
-    if (path,method)==("/people/phone","DELETE"):
-        db.execute("DELETE FROM contact_challenges WHERE owner=?",(owner,))
-        db.execute("DELETE FROM contact_phones WHERE owner=?",(owner,))
-        return "200 OK",status()
-    if (path,method)==("/people/phone","PATCH"):
-        if not row or type(raw.get("discoverable")) is not bool: raise ValueError()
-        db.execute("UPDATE contact_phones SET discoverable=? WHERE owner=?",(raw["discoverable"],owner))
-        return "200 OK",status()
-    now=int(time.time())
-    if (path,method)==("/people/phone/start","POST"):
-        phone=normalized(raw.get("phone"))
-        if not os.environ.get("RIDER_SMS_RU_API_ID"):
-            return "503 Service Unavailable",{"error":"sms offline"}
-        digest=digest_phone(key,phone)
-        if not spend(db,[(owner+":sms",3,1,3600),(digest+":sms",1,1,60),(digest+":day",5,1,86400),
-                         (sealed(key,ip)+":sms",10,1,3600),("sms-global",100,1,86400)],now):
-            return "429 Too Many Requests",{"error":"try later"}
-        otp=f"{secrets.randbelow(1000000):06d}"
-        proof=sealed(key,owner+digest+otp)
-        db.execute("INSERT OR REPLACE INTO contact_challenges VALUES(?,?,?,?,5)",(owner,digest,proof,now+300))
-        db.commit()
-        try: deliver(phone,otp)
-        except (OSError,ValueError,TypeError,AttributeError):
-            db.execute("DELETE FROM contact_challenges WHERE owner=? AND proof=?",(owner,proof))
-            return "503 Service Unavailable",{"error":"sms offline"}
-        return "200 OK",{"sent":True}
-    if (path,method)==("/people/phone/verify","POST"):
-        code=raw.get("code")
-        if not isinstance(code,str) or not re.fullmatch(r"[0-9]{6}",code): raise ValueError()
-        challenge=db.execute("SELECT digest,proof,expires,attempts FROM contact_challenges WHERE owner=?",(owner,)).fetchone()
-        if not challenge or challenge[2]<=now or not challenge[3]:
-            return "403 Forbidden",{"error":"code expired"}
-        digest,proof=challenge[:2]
-        db.execute("UPDATE contact_challenges SET attempts=attempts-1 WHERE owner=?",(owner,))
-        if not hmac.compare_digest(proof,sealed(key,owner+digest+code)):
-            return "403 Forbidden",{"error":"invalid code"}
-        db.execute("DELETE FROM contact_challenges WHERE owner=?",(owner,))
-        if db.execute("SELECT 1 FROM contact_phones WHERE digest=? AND owner<>?",(digest,owner)).fetchone():
-            return "409 Conflict",{"error":"already linked"}
-        db.execute("""INSERT INTO contact_phones VALUES(?,?,0) ON CONFLICT(owner)
-                   DO UPDATE SET digest=excluded.digest,discoverable=0""",(owner,digest))
-        return "200 OK",status()
-    if (path,method)==("/people/contacts","POST"):
-        hashes=raw.get("hashes")
-        if not row: return "403 Forbidden",{"error":"verify your number"}
-        if not isinstance(hashes,list) or len(hashes)>250 or any(not isinstance(h,str) or not re.fullmatch("[a-f0-9]{64}",h) for h in hashes):
-            raise ValueError()
-        keys={sealed(key,"phone:"+h) for h in hashes}
-        if not spend(db,[(owner+":contacts",6000,max(1,len(keys)),86400)],now):
-            return "429 Too Many Requests",{"error":"try later"}
-        rows=db.execute("""SELECT p.id,p.document FROM contact_phones c JOIN public_profiles p ON p.id=c.owner
-                        WHERE c.discoverable=1 AND c.owner<>? AND c.digest IN (SELECT value FROM json_each(?))
-                        ORDER BY p.id""",(owner,json.dumps(sorted(keys))))
-        return "200 OK",[card(*r) for r in rows]
     return "404 Not Found",{"error":"unknown action"}

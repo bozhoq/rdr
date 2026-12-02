@@ -119,6 +119,7 @@ struct RiderActivity: Decodable {
         case "shaka": return "поставил(а) шаку твоему посту"
         case "reply": return "ответил(а) на твой комментарий"
         case "comment": return "оставил(а) комментарий"
+        case "mention": return "отметил(а) тебя в публикации"
         case "repost": return "поделился(-ась) твоим постом"
         default: return "подписался(-ась) на тебя"
         }
@@ -135,7 +136,7 @@ struct RiderChatAttachment: Decodable {
     var isCircle: Bool { contentType == "video/mp4" && filename == "circle.mp4" }
 }
 
-struct RiderChatUpload: Encodable {
+struct RiderChatUpload: Codable {
     static let maxBytes = 5 * 1024 * 1024
     let filename: String
     let contentType: String
@@ -225,10 +226,6 @@ struct RiderPost: Codable, Identifiable {
         return text.isEmpty ? date.formatted(date: .abbreviated, time: .shortened) : String(text.prefix(120))
     }
     var contentID: UUID { sourceID ?? id }
-    var remotePhoto: URL? {
-        guard showsMedia else { return nil }
-        return RiderCommunity.endpoint?.appendingPathComponent("posts/\(contentID.uuidString.lowercased())/photo")
-    }
     var publicURL: URL? {
         guard published == true else { return nil }
         return RiderCommunity.endpoint?.appendingPathComponent("posts/\(contentID.uuidString.lowercased())/view")
@@ -388,9 +385,10 @@ final class RiderSocialStore: ObservableObject {
     @MainActor func publish(_ post: RiderPost) async throws {
         var updated = post
         if RiderCommunity.endpoint != nil {
+            updated.uploadAttempted = true
+            try save(updated)
             try await RiderCommunity.publishPost(post)
             updated.published = true
-            updated.uploadAttempted = true
             updated.hasVideo = post.isVideo
             updated.video = nil
         }
@@ -486,7 +484,24 @@ struct RiderFollowIcon: View {
 
 struct RiderPostSquare: View {
     let post: RiderPost
-    @State private var localImage: UIImage?
+    var zoomsPhoto = false
+    @State private var loadedPhoto: (id: UUID, image: UIImage)?
+    @State private var failed = false
+    @State private var retry = 0
+
+    private struct PhotoRequest: Equatable {
+        let id: UUID?
+        let retry: Int
+    }
+
+    private var image: UIImage? {
+        if let bytes = post.photo, let local = UIImage(data: bytes) { return local }
+        return loadedPhoto?.id == post.contentID ? loadedPhoto?.image : nil
+    }
+
+    private var canLoadPhoto: Bool {
+        post.published == true && post.showsMedia && RiderCommunity.endpoint != nil
+    }
 
     var body: some View {
         RiderTheme.surface
@@ -494,22 +509,19 @@ struct RiderPostSquare: View {
             .overlay {
                 GeometryReader { bounds in
                     Group {
-                        if let data = post.photo, let loaded = UIImage(data: data) {
-                            Image(uiImage: loaded).resizable().scaledToFill()
-                        } else if RiderCommunity.usesLANTrust {
-                            if let localImage { Image(uiImage: localImage).resizable().scaledToFill() }
-                            else { placeholder }
+                        if let image, zoomsPhoto {
+                            RiderZoomablePhoto(image: image, size: bounds.size)
+                        } else if let image {
+                            Image(uiImage: image).resizable().scaledToFill()
+                                .allowsHitTesting(false)
                         } else {
-                            AsyncImage(url: post.remotePhoto) { phase in
-                                if let photo = phase.image { photo.resizable().scaledToFill() }
-                                else { placeholder }
-                            }
+                            placeholder
                         }
                     }
-                    .frame(width: bounds.size.width, height: bounds.size.width)
+                    .frame(width: bounds.size.width, height: bounds.size.height)
                     .clipped()
                 }
-                .allowsHitTesting(false)
+                .allowsHitTesting(zoomsPhoto)
             }
             .clipped()
             .contentShape(.interaction, Rectangle())
@@ -521,18 +533,71 @@ struct RiderPostSquare: View {
                 }
             }
             .accessibilityLabel(post.caption.isEmpty ? (post.isVideo ? "Видео публикации" : "Фото публикации") : post.caption)
-            .task(id: post.remotePhoto) {
-                guard RiderCommunity.usesLANTrust, post.photo == nil, let url = post.remotePhoto else { return }
-                localImage = nil
-                if let data = await RiderCommunity.localPhoto(url), !Task.isCancelled { localImage = UIImage(data: data) }
+            .task(id: PhotoRequest(id: canLoadPhoto ? post.contentID : nil, retry: retry)) {
+                guard canLoadPhoto, image == nil else { return }
+                failed = false
+                do {
+                    let data = try await RiderCommunity.photo(for: post.contentID)
+                    guard let image = UIImage(data: data) else { throw URLError(.cannotDecodeContentData) }
+                    try Task.checkCancellation()
+                    loadedPhoto = (post.contentID, image)
+                } catch {
+                    if !Task.isCancelled { failed = true }
+                }
             }
     }
 
     private var placeholder: some View {
-        ZStack {
-            RiderTheme.surface
-            Image(systemName: "photo").foregroundStyle(.secondary)
+        VStack(spacing: 8) {
+            if canLoadPhoto && !failed {
+                ProgressView().accessibilityLabel("Загрузка фото")
+            } else {
+                Image(systemName: "photo").foregroundStyle(.secondary)
+                if failed {
+                    Text("Фото не загрузилось").font(.caption).foregroundStyle(.secondary)
+                    if zoomsPhoto {
+                        Button("Повторить") { retry += 1 }
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
         }
+    }
+}
+
+private struct RiderZoomablePhoto: View {
+    let image: UIImage
+    let size: CGSize
+    @GestureState private var pinch: MagnifyGesture.Value? = nil
+
+    var body: some View {
+        let zoom = transform(for: pinch)
+        Image(uiImage: image)
+            .resizable().scaledToFit()
+            .frame(width: size.width, height: size.height)
+            .scaleEffect(zoom.scale)
+            .offset(zoom.offset)
+            .frame(width: size.width, height: size.height)
+            .contentShape(Rectangle())
+            .clipped()
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .updating($pinch) { value, state, _ in state = value }
+            )
+            .accessibilityHint("Разведи два пальца, чтобы приблизить фото")
+    }
+
+    private func transform(for pinch: MagnifyGesture.Value?) -> (scale: CGFloat, offset: CGSize) {
+        guard let pinch else { return (1, .zero) }
+        let scale = min(5, max(1, pinch.magnification))
+        let anchored = CGSize(
+            width: (0.5 - pinch.startAnchor.x) * size.width * (scale - 1),
+            height: (0.5 - pinch.startAnchor.y) * size.height * (scale - 1)
+        )
+        let fit = min(size.width / image.size.width, size.height / image.size.height)
+        let x = max(0, (image.size.width * fit * scale - size.width) / 2)
+        let y = max(0, (image.size.height * fit * scale - size.height) / 2)
+        return (scale, CGSize(width: min(x, max(-x, anchored.width)), height: min(y, max(-y, anchored.height))))
     }
 }
 
@@ -604,7 +669,7 @@ struct RiderPostDetail: View {
             VStack(spacing: 10) {
                 RiderFeedCard(post: post, author: author, username: username, avatar: avatar,
                               editable: editable, entry: entry, opensPost: false, openComments: openComments,
-                              onConversation: { conversation = $0 }, embedded: true)
+                              onConversation: { conversation = $0 }, embedded: true, zoomsPhoto: true)
                     .lagoonCard()
                 if editable { publishingControls }
             }
@@ -660,8 +725,10 @@ struct RiderPostDetail: View {
             do {
                 if deleting { try await social.delete(current); dismiss() }
                 else { try await social.publish(current) }
+            } catch RiderCommunity.Rejection.forbidden where !deleting {
+                self.error = "Включи «Публичный профиль», чтобы опубликовать этот пост."
             } catch {
-                self.error = deleting ? "Не удалось удалить публикацию." : "Сначала опубликуйте профиль во вкладке «Райдер». Проверьте подключение и повторите."
+                self.error = deleting ? "Не удалось удалить публикацию." : "Проверь подключение и попробуй опубликовать ещё раз."
             }
         }
     }
@@ -1172,6 +1239,10 @@ struct RiderPostComposer: View {
                 Button { captionFocused = false; creatingGear = true } label: {
                     Label("Добавить комплект", systemImage: "plus.circle")
                 }
+                Button("Сохранить черновик", systemImage: "square.and.arrow.down", action: saveDraft)
+                    .disabled(loading || (photo == nil && trimmed.isEmpty))
+                Text("Черновик можно открыть и опубликовать во вкладке «Райдер», когда появится сеть.")
+                    .font(.footnote).foregroundStyle(.secondary)
                 if let error { Text(error).foregroundStyle(.red) }
             }
             .disabled(sending)
@@ -1254,14 +1325,29 @@ struct RiderPostComposer: View {
         return nil
     }
 
+    private var draftPost: RiderPost {
+        RiderPost(id: postID, createdAt: startedAt, caption: trimmed, location: location,
+                  photo: photo, uploadAttempted: social.posts.first { $0.id == postID }?.uploadAttempted,
+                  equipment: equipment, section: destination, video: video)
+    }
+
+    @MainActor private func saveDraft() {
+        guard !sending, !loading, photo != nil || !trimmed.isEmpty else { return }
+        do {
+            try social.save(draftPost)
+            dismiss()
+        } catch {
+            self.error = "Не удалось сохранить черновик на iPhone. Проверь, есть ли свободное место."
+        }
+    }
+
     @MainActor private func publish() {
         guard !sending, !loading, photo != nil || !trimmed.isEmpty else { return }
         captionFocused = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         sending = true
         error = nil
-        let post = RiderPost(id: postID, createdAt: startedAt, caption: trimmed, location: location,
-                             photo: photo, equipment: equipment, section: destination, video: video)
+        let post = draftPost
         Task {
             defer { sending = false }
             do {
@@ -1270,7 +1356,11 @@ struct RiderPostComposer: View {
             } catch RiderCommunity.Rejection.forbidden {
                 self.error = "Включи «Публичный профиль» в настройках Rider, чтобы публиковать."
             } catch {
-                self.error = "Не удалось опубликовать. Текст и вложение остались здесь, попробуй ещё раз."
+                if social.posts.contains(where: { $0.id == post.id }) {
+                    self.error = "Не удалось опубликовать. Черновик сохранён во вкладке «Райдер». Попробуй снова, когда появится сеть."
+                } else {
+                    self.error = "Не удалось сохранить пост на iPhone. Проверь, есть ли свободное место."
+                }
             }
         }
     }
@@ -1292,10 +1382,7 @@ private struct RiderPostLocationChoice: View {
                     dismiss()
                 }
             }
-            ForEach(spots.filter { spot in
-                search.isEmpty || spot.name.localizedCaseInsensitiveContains(search) ||
-                    spot.accessPoints?.contains(where: { $0.name.localizedCaseInsensitiveContains(search) }) == true
-            }) { spot in
+            ForEach(spots.filter { $0.matchesSearch(name) }) { spot in
                 Button(spot.name) {
                     selection = RiderPostLocation(name: spot.name, latitude: spot.latitude, longitude: spot.longitude)
                     dismiss()
@@ -1403,6 +1490,7 @@ struct RiderFeedCard: View {
     var openComments = false
     var onConversation: ((RiderPerson) -> Void)?
     var embedded = false
+    var zoomsPhoto = false
     @State private var pendingConversation: RiderPerson?
     @State private var changingReaction = false
     @State private var changingFollow = false
@@ -1526,7 +1614,8 @@ struct RiderFeedCard: View {
     }
 
     private var postPhoto: some View {
-        RiderPostSquare(post: post).clipShape(RoundedRectangle(cornerRadius: 14))
+        RiderPostSquare(post: post, zoomsPhoto: zoomsPhoto && !post.isVideo)
+            .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
     @MainActor private func loadInitialReaction() async {
@@ -2078,10 +2167,8 @@ struct RiderInboxView: View {
                 } else {
                     ProgressView()
                 }
-                if !choosingRecipient || connections != nil || failed {
-                    let excluding = choosingRecipient ? (connections?.allIDs ?? []) : Set((people ?? []).map(\.id))
-                    RiderGlobalSearchSection(query: query, excluding: excluding) { recipientRow($0) }
-                }
+                let excluding = choosingRecipient ? (connections?.allIDs ?? []) : Set((people ?? []).map(\.id))
+                RiderGlobalSearchSection(query: query, excluding: excluding) { recipientRow($0) }
             }
         }
         .scrollContentBackground(.hidden)
@@ -2189,6 +2276,8 @@ struct RiderThreadView: View {
     @State private var sendingAt: Date?
     @State private var draft = ""
     @State private var draftID = UUID()
+    @State private var pending: PendingMessage?
+    @State private var confirmingDiscard = false
     @State private var sending = false
     @FocusState private var composingText: Bool
     @State private var pickingPhoto = false
@@ -2197,6 +2286,17 @@ struct RiderThreadView: View {
     @State private var attachment: RiderChatUpload?
     @State private var preparingAttachment = false
     @State private var error: String?
+
+    private struct PendingMessage: Codable {
+        let id: UUID
+        let text: String
+        let attachment: RiderChatUpload
+    }
+
+    private var pendingFile: URL? {
+        guard peer.id.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else { return nil }
+        return RiderLocalAccount.directory("PendingMessages").appendingPathComponent(peer.id + ".json")
+    }
 
     init(peer: RiderPerson) {
         self.peer = peer
@@ -2239,7 +2339,15 @@ struct RiderThreadView: View {
             }
         }
         .navigationDestination(item: $conversation) { RiderThreadView(peer: $0) }
-        .onAppear { visible = true }
+        .onAppear {
+            visible = true
+            if pending == nil { restorePending() }
+        }
+        .confirmationDialog("Убрать сообщение из очереди?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button("Убрать из очереди", role: .destructive) { discardPending() }
+        } message: {
+            Text("Если сервер успел принять сообщение, оно останется в переписке.")
+        }
         .onDisappear {
             visible = false
             recorder.cancelPress()
@@ -2336,6 +2444,15 @@ struct RiderThreadView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 7) {
             if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
+            if pending != nil && !sending {
+                HStack {
+                    Button("Повторить отправку", action: send)
+                        .buttonStyle(.borderedProminent)
+                    Button("Убрать из очереди", role: .destructive) { confirmingDiscard = true }
+                        .buttonStyle(.plain)
+                }
+                .font(.caption)
+            }
             if let attachment {
                 HStack {
                     Label(attachment.filename, systemImage: "paperclip").font(.caption).lineLimit(1)
@@ -2345,7 +2462,7 @@ struct RiderThreadView: View {
                         draftID = UUID()
                     } label: { Image(systemName: "xmark.circle") }
                     .accessibilityLabel("Убрать вложение")
-                    .disabled(sending)
+                    .disabled(sending || pending != nil)
                 }
             }
             RiderMentionSuggestions.forText($draft, editing: composingText, limit: 1000)
@@ -2359,7 +2476,7 @@ struct RiderThreadView: View {
                 if text.isEmpty && attachment == nil {
                     RiderChatCapture(recorder: recorder, event: recordEvent)
                         .disabled(sending || preparingAttachment)
-                } else {
+                } else if pending == nil {
                     Button(action: send) {
                         Image(systemName: "arrow.up").font(.body.bold())
                             .frame(minWidth: 44, minHeight: 44)
@@ -2404,7 +2521,7 @@ struct RiderThreadView: View {
                     .contentShape(.interaction, Rectangle())
             }
             .accessibilityLabel("Добавить изображение")
-            .disabled(sending || preparingAttachment || recorder.busy)
+            .disabled(sending || pending != nil || preparingAttachment || recorder.busy)
             TextField("Сообщение", text: $draft, axis: .vertical)
                 .textFieldStyle(.roundedBorder).lineLimit(1...4)
                 .focused($composingText)
@@ -2412,7 +2529,7 @@ struct RiderThreadView: View {
                     if !sending { draftID = UUID() }
                     if value.count > 1000 { draft = String(value.prefix(1000)) }
                 }
-                .disabled(sending || recorder.busy)
+                .disabled(sending || pending != nil || recorder.busy)
         }
     }
 
@@ -2474,6 +2591,9 @@ struct RiderThreadView: View {
             guard !Task.isCancelled, !sending, revision == messageRevision, visible else { return }
             messages = result
             error = nil
+            if let pending, result.contains(where: { $0.mine && $0.id == pending.id }) {
+                discardPending()
+            }
             let incoming = result.filter { !$0.mine && $0.read != true }.map(\.id)
             if phase == .active, !incoming.isEmpty,
                let counts = try? await RiderCommunity.readMessages(from: peer.id, ids: incoming) {
@@ -2485,10 +2605,30 @@ struct RiderThreadView: View {
     }
 
     private func send() {
-        let body = text
-        let upload = attachment
-        let id = draftID
+        let body = pending?.text ?? text
+        let upload = pending?.attachment ?? attachment
+        let id = pending?.id ?? draftID
         guard !sending, !preparingAttachment, !body.isEmpty || upload != nil else { return }
+        let file = pendingFile
+        if let upload, pending == nil {
+            guard let file else {
+                error = "Не удалось подготовить сохранение вложения."
+                return
+            }
+            if FileManager.default.fileExists(atPath: file.path) {
+                restorePending()
+                return
+            }
+            let queued = PendingMessage(id: id, text: body, attachment: upload)
+            do {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(queued).write(to: file, options: [.atomic, .completeFileProtection])
+                pending = queued
+            } catch {
+                error = "Не удалось сохранить вложение для отправки. Попробуй ещё раз."
+                return
+            }
+        }
         composingText = false
         sending = true
         sendingAt = Date()
@@ -2505,6 +2645,11 @@ struct RiderThreadView: View {
                 }
                 messages = result
                 messageRevision += 1
+                if upload != nil, let file {
+                    do { try removePendingFile(file) }
+                    catch { error = "Сообщение отправлено. Не удалось очистить локальную очередь." }
+                    pending = nil
+                }
                 draftID = UUID()
                 draft = ""
                 attachment = nil
@@ -2512,8 +2657,41 @@ struct RiderThreadView: View {
             } catch RiderCommunity.Rejection.forbidden {
                 error = "Сначала опубликуй профиль во вкладке «Райдер»."
             } catch {
-                self.error = "Не удалось отправить сообщение. Попробуй ещё раз."
+                self.error = upload == nil ? "Не удалось отправить сообщение. Попробуй ещё раз."
+                    : "Сервер не подтвердил отправку. Вложение сохранено для повтора."
             }
+        }
+    }
+
+    private func restorePending() {
+        guard let file = pendingFile, FileManager.default.fileExists(atPath: file.path) else { return }
+        do {
+            let queued = try JSONDecoder().decode(PendingMessage.self, from: Data(contentsOf: file))
+            pending = queued
+            draft = queued.text
+            attachment = queued.attachment
+            error = "В очереди есть сообщение с вложением."
+        } catch {
+            error = "Не удалось прочитать локальную очередь вложений."
+        }
+    }
+
+    private func removePendingFile(_ file: URL) throws {
+        do { try FileManager.default.removeItem(at: file) }
+        catch let failure as CocoaError where failure.code == .fileNoSuchFile { return }
+    }
+
+    private func discardPending() {
+        guard !sending, pending != nil, let file = pendingFile else { return }
+        do {
+            try removePendingFile(file)
+            pending = nil
+            draft = ""
+            attachment = nil
+            draftID = UUID()
+            error = nil
+        } catch {
+            error = "Не удалось очистить локальную очередь. Попробуй ещё раз."
         }
     }
     @MainActor private func attachPhoto() async {
@@ -2603,24 +2781,35 @@ private struct RiderChatAttachmentView: View {
             guard attachment.size > 0, attachment.size <= RiderChatUpload.maxBytes else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            if attachment.isCircle,
-               (try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) == attachment.size,
-               FileManager.default.isReadableFile(atPath: file.url.path) {
-                shareFile = file
-                failed = false
-                return
+            let cached = (try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) == attachment.size
+                && FileManager.default.isReadableFile(atPath: file.url.path)
+            if !cached {
+                let data = try await RiderCommunity.attachment(for: message, with: peer)
+                try Task.checkCancellation()
+                guard data.count == attachment.size else { throw CocoaError(.fileReadCorruptFile) }
+                try file.store(data)
             }
-            let data = try await RiderCommunity.attachment(for: message, with: peer)
-            guard !Task.isCancelled else { return }
-            guard data.count == attachment.size else { throw CocoaError(.fileReadCorruptFile) }
-            try file.store(data)
-            if attachment.showsPhoto,
-               let thumbnail = RiderPostComposer.postJPEG(data) { preview = UIImage(data: thumbnail) }
+            if attachment.showsPhoto {
+                let thumbnail = await Task.detached(priority: .userInitiated) {
+                    Self.thumbnail(at: file.url)
+                }.value
+                try Task.checkCancellation()
+                preview = thumbnail.map { UIImage(cgImage: $0) }
+            }
             shareFile = file
             failed = false
         } catch {
             if !Task.isCancelled { failed = true }
         }
+    }
+
+    private nonisolated static func thumbnail(at url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 880
+        ] as CFDictionary)
     }
 }
 

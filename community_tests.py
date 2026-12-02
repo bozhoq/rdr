@@ -205,7 +205,7 @@ class CommunityTests(unittest.TestCase):
             self.call("PUT", "/sos/foreground", device, {"location":location})
         self.call("PUT", "/people/preferences", opted_out,
                   {kind:kind != "sos" for kind in rider_discovery.ALERT_KINDS})
-        self.assertEqual(self.call("GET", "/sos/status", self.me), {"ready":True})
+        self.assertEqual(self.call("GET", "/sos/status", self.me), {"ready":True,"foreground":True})
 
         for sender, receiver, key in [(self.me, self.audience, 700), (self.audience, self.me, 701)]:
             uid = str(UUID(int=key))
@@ -216,11 +216,17 @@ class CommunityTests(unittest.TestCase):
                 self.assertEqual(self.call("GET", "/sos/inbox", excluded), [])
             self.assertEqual([row["id"] for row in self.call("GET", "/sos/inbox", receiver)], [uid])
             self.call("GET", "/sos/inbox", receiver)
-            self.assertEqual(self.call("GET", path + "/receipt", sender)["seenInApp"], 1)
+            receipt = self.call("GET", path + "/receipt", sender)
+            self.assertEqual((receipt["seenInApp"], receipt["openedInApp"]), (1,0))
+            self.call("PUT", path + "/opened", far, expect=404)
+            self.call("PUT", path + "/opened", receiver)
+            self.call("PUT", path + "/opened", receiver)
+            self.assertEqual(self.call("GET", path + "/receipt", sender)["openedInApp"], 1)
             self.call("PUT", path + "/decision", receiver, {"action":"accept"})
             self.assertEqual(len(self.call("GET", path + "/receipt", sender)["responders"]), 1)
             self.call("PUT", path + "/close", sender)
             self.assertEqual(self.call("GET", "/sos/inbox", receiver), [])
+            self.call("PUT", path + "/opened", receiver, expect=404)
 
         self.call("DELETE", "/sos/receiver", self.audience)
         uid = str(UUID(int=702))
@@ -228,6 +234,14 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(result["recipients"], 0)
         self.call("PUT", "/sos/foreground", self.audience, {"location":coords})
         self.assertEqual(self.call("GET", "/sos/inbox", self.audience)[0]["id"], uid)
+
+    def test_sos_ignores_stale_receiver_location(self):
+        with patch.dict(os.environ, {"RIDER_SOS_FOREGROUND": "1"}):
+            fix = {"latitude": 45, "longitude": 33, "accuracy": 10, "capturedAt": self.now}
+            self.call("PUT", "/sos/foreground", self.audience, {"location":fix})
+            self.now += 91
+            signal = {"id":str(UUID(int=2001)), "name":"Андрей", "location":dict(fix, capturedAt=self.now)}
+            self.assertEqual(self.call("POST", "/sos", self.me, signal)["recipients"], 0)
 
     def test_sos_accept_skip_and_sender_notification(self):
         coords = dict(latitude=45, longitude=33, accuracy=10, capturedAt=self.now)
@@ -302,25 +316,35 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/people/search", self.me,
                                    {"query": "@", "mentions": True})["people"], [])
 
-    def test_verified_opt_in_contacts(self):
+    def test_phone_and_sms_routes_are_unavailable(self):
         self.publish(self.me, "person")
+        for method, path in (("GET", "/people/phone"), ("POST", "/people/phone/start"),
+                             ("POST", "/people/phone/verify"), ("POST", "/people/contacts")):
+            self.call(method, path, self.me, {}, expect=404)
+
+    def test_new_profile_is_public_and_prompts_for_setup_until_saved(self):
+        self.enterContext(patch.dict(os.environ, {"RIDER_SMTP_HOST":"localhost", "RIDER_SMTP_FROM":"rider@example.test"}))
+        with patch.object(rider_discovery, "deliver_email") as sender:
+            self.call("POST", "/account/start", self.me, {"kind":"email","contact":"new@example.test"})
+            self.call("POST", "/account/verify", self.me, {"code":sender.call_args.args[1]})
         self.publish(self.audience, "viewer")
-        self.enterContext(patch.dict(os.environ, {"RIDER_SMS_RU_API_ID":"test"}))
-        sms = self.enterContext(patch.object(rider_discovery, "deliver"))
-        for token, phone in [(self.me,"+12025550101"), (self.audience,"+12025550102")]:
-            self.call("POST", "/people/phone/start", token, {"phone":phone})
-            code = sms.call_args.args[1]
-            self.call("POST", "/people/phone/verify", token, {"code":str((int(code)+1)%1000000).zfill(6)}, expect=403)
-            self.assertTrue(self.call("POST", "/people/phone/verify", token, {"code":code})["verified"])
-        request = {"hashes":[hashlib.sha256(b"+12025550101").hexdigest()]}
-        self.assertEqual(self.call("POST", "/people/contacts", self.audience, request), [])
-        self.call("PATCH", "/people/phone", self.me, {"discoverable":True})
-        self.assertEqual(self.call("POST", "/people/contacts", self.audience, request)[0]["username"], "person")
-        self.call("DELETE", "/people/phone", self.me)
-        self.assertEqual(self.call("POST", "/people/contacts", self.audience, request), [])
-        self.call("POST", "/people/phone/start", self.me, {"phone":"+12025550103"})
-        self.now += 301
-        self.call("POST", "/people/phone/verify", self.me, {"code":sms.call_args.args[1]}, expect=403)
+        profile = self.call("GET", "/registration", self.me)
+        self.assertTrue(profile["profileSetupPending"])
+        self.assertFalse(profile["required"])
+        path = "/riders/" + profile["profileID"] + "/invite"
+        self.assertIn(("rider-profile://open/" + profile["profileID"]).encode(),
+                      self.call("GET", path, self.audience, raw=True))
+        for query in ("@" + profile["username"], ""):
+            people = self.call("POST", "/people/search", self.audience, {"query":query})["people"]
+            self.assertIn(profile["profileID"], [p["id"] for p in people])
+        self.assertEqual(self.call("POST", "/people/search", self.me, {"query":"@" + profile["username"]})["people"], [])
+        self.call("PUT", "/me", self.me, dict(name="Test", username="new_rider", totals=self.totals))
+        self.assertTrue(self.call("GET", "/registration", self.me)["profileSetupPending"])
+        self.call("PUT", "/me", self.me, dict(name="Test", username="new_rider", totals=self.totals,
+                  publicProfile=False, profileSetupComplete=True))
+        self.assertFalse(self.call("GET", "/registration", self.me)["profileSetupPending"])
+        self.assertEqual(self.call("POST", "/people/search", self.audience, {"query":"@new_rider"})["people"], [])
+        self.call("GET", path, self.audience, expect=404)
 
     def test_email_code_creates_and_reopens_profile_without_registration(self):
         self.enterContext(patch.dict(os.environ, {"RIDER_SMTP_HOST":"localhost",
@@ -353,6 +377,25 @@ class CommunityTests(unittest.TestCase):
         self.now += 61
         self.publish("c"*72, "other_rider")
         verify("c"*72, request("c"*72, address, "link"), 409)
+
+    def test_post_mention_is_linked_to_publication_with_one_alert(self):
+        self.publish(self.me, "sender")
+        self.publish(self.audience, "dasha")
+        bystander = "c" * 72
+        self.publish(bystander, "bystander")
+        post = str(UUID(int=112))
+        body = {"id":post, "section":"journal", "caption":"Каталка с @Dasha и @dasha. @sender, kontakt@bystander.test"}
+        for _ in range(2):
+            self.call("PUT", "/posts/" + post, self.me, body)
+        events = self.call("GET", "/people/alerts", self.audience)
+        self.assertEqual([event["kind"] for event in events], ["mention"])
+        self.assertEqual(self.call("GET", "/unread", self.audience)["activity"], 1)
+        activity = self.call("GET", "/activity", self.audience)
+        self.assertEqual([(event["kind"], event["postID"]) for event in activity], [("mention",post)])
+        self.assertEqual(self.call("GET", "/people/alerts", bystander), [])
+        self.assertEqual(self.call("GET", "/people/alerts", self.me), [])
+        self.call("PUT", "/posts/" + post, self.me, dict(body, caption="Без упоминания"))
+        self.assertEqual(self.call("GET", "/activity", self.audience), [])
 
     def test_demo_alert_delivery_and_preferences(self):
         recipient = self.publish(self.me, "recipient")["mine"]["id"]
@@ -482,6 +525,31 @@ class CommunityTests(unittest.TestCase):
         suffix = "/" + message + "/attachment"
         self.assertEqual(self.call("GET", "/messages/" + rider["id"] + suffix, self.audience, raw=True), clip)
         self.call("GET", "/messages/" + rider["id"] + suffix, third, expect=404)
+
+    def test_photo_message_and_video_story_download_from_another_account(self):
+        author = self.publish(self.me, "media_author")["mine"]
+        recipient = self.publish(self.audience, "media_recipient")["mine"]
+        third = "c" * 72
+        self.publish(third, "other_viewer")
+        photo = b"\xff\xd8\xff\xd9"
+        cover = base64.b64encode(photo).decode()
+        clip = bytes.fromhex("000000186674797069736f6d30303030")
+        story = str(UUID(int=816))
+        path = "/stories/" + story
+        self.call("PUT", path, self.me, dict(id=story, caption="", photo=cover, video=base64.b64encode(clip).decode()))
+        stories = self.call("GET", "/stories", self.audience)
+        self.assertEqual([(item["id"], item["video"]) for item in stories], [(story, True)])
+        self.assertEqual(self.call("GET", path + "/media", self.audience, raw=True), clip)
+
+        message = str(UUID(int=817))
+        photo_upload = dict(filename="Фото.jpg", contentType="image/jpeg", data=cover)
+        self.call("PUT", f"/messages/{recipient['id']}/{message}", self.me, {"text": "", "attachment": photo_upload})
+        conversation = f"/messages/{author['id']}"
+        received = self.call("GET", conversation, self.audience)
+        self.assertEqual(received[0]["attachment"]["contentType"], "image/jpeg")
+        attachment = f"{conversation}/{message}/attachment"
+        self.assertEqual(self.call("GET", attachment, self.audience, raw=True), photo)
+        self.call("GET", attachment, third, expect=404)
 
     def test_private_registered_rider_follows_and_activity_can_be_cleared(self):
         rider = self.call("PUT", "/me", self.me, dict(name="Private", username="private_rider",

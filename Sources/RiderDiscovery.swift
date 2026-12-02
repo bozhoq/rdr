@@ -1,18 +1,11 @@
 import SwiftUI
 import CoreLocation
-import Contacts
-import CryptoKit
 
 struct RiderDirectory: Decodable {
     var people: [RiderPerson]
     var nearby: [RiderPerson]
     var following: [RiderPerson]? = nil
     var followers: [RiderPerson]? = nil
-}
-struct RiderPhoneStatus: Decodable {
-    let verified: Bool
-    let discoverable: Bool
-    let smsAvailable: Bool
 }
 private struct DirectoryInput: Encodable {
     var query = ""
@@ -58,10 +51,9 @@ struct RiderGlobalSearchSection<Row: View>: View {
                 } else if failedQuery == query {
                     Button("Повторить поиск") { Task { await load(query) } }
                 } else {
-                    ProgressView()
+                    ProgressView().task(id: query) { await load(query) }
                 }
             }
-            .task(id: query) { await load(query) }
         }
     }
 
@@ -171,51 +163,6 @@ struct RiderMentionSuggestions: View {
     }
 }
 
-private enum ContactNumbers {
-    static func hash(_ value: String) -> String? {
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.range(of: #"^[+0-9() .-]{7,40}$"#, options: .regularExpression) != nil else { return nil }
-        var digits = cleaned.filter { $0 >= "0" && $0 <= "9" }
-        if !cleaned.hasPrefix("+") {
-            if digits.count == 11, digits.first == "8" || digits.first == "7" { digits = "7" + digits.dropFirst() }
-            else if digits.count == 10 { digits = "7" + digits }
-            else { return nil }
-        }
-        guard (8...15).contains(digits.count), digits.first != "0" else { return nil }
-        return SHA256.hash(data: Data(("+" + digits).utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    static func matches(_ hashes: [String]) async throws -> [RiderPerson] {
-        var found: [String: RiderPerson] = [:]
-        for offset in stride(from: 0, to: hashes.count, by: 250) {
-            try Task.checkCancellation()
-            let chunk = Array(hashes[offset..<min(offset + 250, hashes.count)])
-            let result: [RiderPerson] = try await RiderCommunity.decode("people/contacts", method: "POST",
-                body: JSONEncoder().encode(["hashes": chunk]))
-            for person in result { found[person.id] = person }
-        }
-        return found.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
-    static func fromAddressBook(ask: Bool) async throws -> [RiderPerson] {
-        let store = CNContactStore()
-        if ask && CNContactStore.authorizationStatus(for: .contacts) == .notDetermined {
-            guard try await store.requestAccess(for: .contacts) else { throw URLError(.noPermissionsToReadFile) }
-        }
-        let hashes = try await Task.detached(priority: .userInitiated) {
-            let request = CNContactFetchRequest(keysToFetch: [CNContactPhoneNumbersKey as CNKeyDescriptor])
-            var numbers = Set<String>()
-            try CNContactStore().enumerateContacts(with: request) { contact, _ in
-                for phone in contact.phoneNumbers {
-                    if let h = hash(phone.value.stringValue) { numbers.insert(h) }
-                }
-            }
-            return numbers.sorted()
-        }.value
-        return try await matches(hashes)
-    }
-}
-
 struct RiderPeopleEntry: View {
     @ObservedObject var recorder: SessionRecorder
 
@@ -241,18 +188,15 @@ private struct RiderPeopleView: View {
     @State private var page: RiderDirectory?
     @State private var useArea = false
     @State private var error: String?
-    @State private var phone: RiderPhoneStatus?
-    @State private var friends: [RiderPerson]?
-    @State private var matching = false
-    @State private var contactsError: String?
-    @State private var confirmContacts = false
-    @AppStorage("rider.contactMatchEnabled") private var contactsEnabled = false
+    @Environment(\.openURL) private var openURL
+    @AppStorage("rider.accountID") private var accountID = ""
+    @State private var checkingInvite = false
+    @State private var inviteError: String?
     private var input: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var isNumber: Bool { ContactNumbers.hash(input) != nil }
     private var fix: CLLocationCoordinate2D? { useArea ? recorder.usableFix?.coordinate : nil }
     private var coarseLat: Double? { fix.map { ($0.latitude * 10).rounded()/10 } }
     private var coarseLon: Double? { fix.map { ($0.longitude * 10).rounded()/10 } }
-    private var searchKey: String { "\(input)|\(coarseLat ?? 999)|\(coarseLon ?? 999)|\(phone?.verified == true)" }
+    private var searchKey: String { "\(input)|\(coarseLat ?? 999)|\(coarseLon ?? 999)" }
 
     var body: some View {
         List {
@@ -261,18 +205,17 @@ private struct RiderPeopleView: View {
                 Button("Повторить поиск") { Task { await load() } }
             }
             if input.isEmpty {
-                Text("Публичный профиль можно найти по нику или @юзернейму. По номеру находятся райдеры, разрешившие такой поиск.")
+                Text("Публичный профиль можно найти по нику или @юзернейму.")
                     .font(.footnote).foregroundStyle(.secondary)
-                Section("Знакомые") {
-                    if phone?.verified == true {
-                        if let friends { rows(friends); if friends.isEmpty { Text("Совпадений пока нет").foregroundStyle(.secondary) } }
-                        if matching { ProgressView() }
-                        Button(contactsEnabled ? "Обновить контакты" : "Найти знакомых из контактов") {
-                            if contactsEnabled { Task { await match(ask: true) } } else { confirmContacts = true }
-                        }.disabled(matching)
-                        if let contactsError { Text(contactsError).font(.caption) }
-                    } else {
-                        NavigationLink { RiderPhoneSettings() } label: { Label("Привязать номер для поиска знакомых", systemImage: "person.crop.circle.badge.checkmark") }
+                if let url = telegramInvite {
+                    Section {
+                        Button {
+                            Task { await shareInvite(url) }
+                        } label: { Label("Пригласить через Telegram", systemImage: "paperplane.fill") }
+                        .disabled(checkingInvite)
+                        if let inviteError { Text(inviteError).font(.footnote).foregroundStyle(.secondary) }
+                    } header: { Text("Знакомые") } footer: {
+                        Text("Выбери знакомого в Telegram и отправь ссылку на свой профиль Rider.")
                     }
                 }
                 Section {
@@ -290,7 +233,7 @@ private struct RiderPeopleView: View {
                 }
             }
             if let page {
-                Section(input.isEmpty ? "Рекомендованные райдеры" : isNumber ? "По номеру" : "Глобальный поиск") {
+                Section(input.isEmpty ? "Рекомендованные райдеры" : "Глобальный поиск") {
                     rows(page.people)
                     if page.people.isEmpty { Text("Никого не найдено").foregroundStyle(.secondary) }
                 }
@@ -298,16 +241,8 @@ private struct RiderPeopleView: View {
         }
         .navigationTitle("Найти райдеров").navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Ник, @юзернейм или номер")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Ник или @юзернейм")
         .task(id: searchKey) { await load() }
-        .task {
-            phone = try? await RiderCommunity.decode("people/phone")
-            if contactsEnabled && phone?.verified == true { await match(ask: false) }
-        }
-        .alert("Найти знакомых?", isPresented: $confirmContacts) {
-            Button("Продолжить") { contactsEnabled = true; Task { await match(ask: true) } }
-            Button("Отмена", role: .cancel) {}
-        } message: { Text("Rider передаст серверу хеши номеров из разрешённых контактов. Имена останутся на iPhone. Сверку можно отключить в настройках номера.") }
     }
     @ViewBuilder private func rows(_ people: [RiderPerson]) -> some View {
         ForEach(people) { p in
@@ -316,90 +251,46 @@ private struct RiderPeopleView: View {
             }
         }
     }
-    @MainActor private func match(ask: Bool) async {
-        guard !matching else { return }
-        matching = true
-        defer { matching = false }
-        do { friends = try await ContactNumbers.fromAddressBook(ask: ask); contactsError = nil }
-        catch { friends = nil; contactsError = "Проверь доступ к контактам в настройках iPhone и подключение к Rider." }
+    private var telegramInvite: URL? {
+        guard !RiderCommunity.usesLANTrust, let endpoint = RiderCommunity.endpoint,
+              accountID.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else { return nil }
+        let invite = endpoint.appendingPathComponent("riders").appendingPathComponent(accountID).appendingPathComponent("invite")
+        var share = URLComponents()
+        share.scheme = "https"
+        share.host = "t.me"
+        share.path = "/share/url"
+        share.queryItems = [
+            URLQueryItem(name: "url", value: invite.absoluteString),
+            URLQueryItem(name: "text", value: "Найди меня в Rider 🌊")
+        ]
+        return share.url
     }
+
+    @MainActor private func shareInvite(_ url: URL) async {
+        checkingInvite = true
+        inviteError = nil
+        defer { checkingInvite = false }
+        do {
+            let profile = try await RiderCommunity.request("me").mine?.profile
+            guard let profile, profile.publicProfile ?? true else {
+                inviteError = "Включи «Публичный профиль» в настройках Райдер, чтобы поделиться ссылкой."
+                return
+            }
+            openURL(url)
+        } catch {
+            inviteError = "Не удалось проверить профиль. Попробуй ещё раз."
+        }
+    }
+
     @MainActor private func load() async {
         page = nil
         error = nil
         let next = DirectoryInput(query: input, lat: coarseLat, lon: coarseLon)
         do {
             if !input.isEmpty { try await Task.sleep(for: .milliseconds(280)) }
-            let response: RiderDirectory
-            if isNumber, let h = ContactNumbers.hash(input) {
-                guard phone?.verified == true else { error = "Для поиска по номеру привяжи свой номер в профиле."; return }
-                response = RiderDirectory(people: try await ContactNumbers.matches([h]), nearby: [])
-            } else {
-                response = try await directory(next)
-            }
+            let response = try await directory(next)
             try Task.checkCancellation()
             page = response
         } catch { if !Task.isCancelled { self.error = "Не удалось получить список райдеров." } }
-    }
-}
-
-struct RiderPhoneSettings: View {
-    @State private var status: RiderPhoneStatus?
-    @State private var number = ""
-    @State private var code = ""
-    @State private var sent = false
-    @State private var busy = false
-    @State private var message: String?
-    @State private var removing = false
-    @AppStorage("rider.contactMatchEnabled") private var sync = false
-    var body: some View {
-        Form {
-            if let status {
-                if status.verified {
-                    Label("Номер подтверждён", systemImage: "checkmark.seal.fill")
-                    Toggle("Находить меня по номеру", isOn: Binding(get: { status.discoverable }, set: { value in
-                        run { self.status = try await RiderCommunity.decode("people/phone", method: "PATCH", body: JSONEncoder().encode(["discoverable":value])) }
-                    }))
-                    Text("Совпадения видны другим райдерам с подтверждённым номером, когда твой профиль публичный.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    if sync { Button("Отключить сверку контактов") { sync = false } }
-                    Button("Отвязать номер", role: .destructive) { removing = true }
-                } else if status.smsAvailable {
-                    Section("Привязка номера") {
-                        TextField("+7 …", text: $number).textContentType(.telephoneNumber).keyboardType(.phonePad)
-                            .disabled(sent)
-                        if sent {
-                            TextField("Код из SMS", text: $code).keyboardType(.numberPad).textContentType(.oneTimeCode)
-                            Button("Подтвердить") { run {
-                                self.status = try await RiderCommunity.decode("people/phone/verify", method: "POST", body: JSONEncoder().encode(["code":code]))
-                                code = ""; number = ""; sent = false
-                            } }.disabled(code.count != 6)
-                            Button("Изменить номер или запросить код снова") { sent = false; code = "" }
-                        } else {
-                            Button("Получить код") { run {
-                                let _: [String:Bool] = try await RiderCommunity.decode("people/phone/start", method: "POST", body: JSONEncoder().encode(["phone":number]))
-                                sent = true
-                            } }.disabled(ContactNumbers.hash(number) == nil)
-                        }
-                    }
-                } else { Text("Этот сервер пока не отправляет SMS. Поиск по нику и @юзернейму уже работает.") }
-            } else if message == nil { ProgressView() }
-            if let message { Text(message).foregroundStyle(.secondary); Button("Обновить") { run { try await refresh() } } }
-            if busy { ProgressView() }
-        }.disabled(busy)
-        .navigationTitle("Номер телефона").navigationBarTitleDisplayMode(.inline)
-        .task { do { try await refresh() } catch { message = "Сервер Rider недоступен." } }
-        .confirmationDialog("Отвязать номер от Rider?", isPresented: $removing) {
-            Button("Отвязать номер", role: .destructive) { run {
-                self.status = try await RiderCommunity.decode("people/phone", method: "DELETE"); sync = false
-            } }
-        }
-    }
-    @MainActor private func refresh() async throws { status = try await RiderCommunity.decode("people/phone") }
-    private func run(_ action: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }; busy = true; message = nil
-        Task { defer { busy = false }; do { try await action() }
-            catch RiderCommunity.Rejection.conflict { message = "Этот номер уже привязан к другому аккаунту." }
-            catch { message = "Не удалось выполнить запрос. Проверь номер или код и попробуй чуть позже." }
-        }
     }
 }

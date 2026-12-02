@@ -38,6 +38,15 @@ import FoundationXML
         check(LiveJumpEstimate.speedDistance(start: -0.5, end: 2, gps: speedFixes, motionClock: origin) == nil &&
               LiveJumpEstimate.speedDistance(start: 0.5, end: 3.5, gps: speedFixes.filter { $0.id != speedFixes[1].id && $0.id != speedFixes[2].id }, motionClock: origin) == nil,
               "Do not extrapolate speed or bridge a GPS gap")
+        var spikeRoute = RouteFilter()
+        let spike = [0.0, 0.00004, 0.00040, 0.00012, 0.00016].enumerated().compactMap { pair in
+            spikeRoute.accept(point(Double(pair.offset), lon: pair.element, accuracy: 2, speed: 5, speedAccuracy: 0.4),
+                              notBefore: origin)
+        }
+        check(spike.count == 5 &&
+              LiveJumpEstimate.speedDistance(start: 0.5, end: 3.5, gps: spike, motionClock: origin) == nil &&
+              LiveJumpEstimate.gpsDistance(start: 0.5, end: 3.5, gps: spike, motionClock: origin) == nil,
+              "A GPS jump below the route speed limit still invalidates the distance if speeds disagree")
         var fastRoute = RouteFilter()
         let fast = (0...4).compactMap { i in
             fastRoute.accept(point(Double(i), accuracy: 12, speed: 8, speedAccuracy: 2), notBefore: origin)
@@ -606,6 +615,34 @@ import FoundationXML
         let restored = try store.history()[0]
         check(restored.setup?.spot == "Тестовый спот" && restored.setup?.placement == .waist, "Setup persists and trims")
         check(restored.gpsMetrics?.accepted == 5 && restored.review?.notes == "notes", "Independent edits preserve fields")
+        let interrupted = SessionSummary(startedAt: origin, gpsEnabledAtStart: true, batteryAtStartPercent: 70)
+        let interruptedLog = try store.makeLog(for: interrupted)
+        try interruptedLog.writeStart(interrupted, systemVersion: "test")
+        try interruptedLog.append("location", point(0, lon: 0))
+        try interruptedLog.append("location", point(1, lon: 0.0001))
+        try interruptedLog.checkpoint(interrupted)
+        interruptedLog.close()
+        let interruptedURL = store.logURL(for: interrupted.id)
+        let interruptedMetadata = interruptedURL.deletingLastPathComponent().appendingPathComponent("summary.json")
+        try Data("incomplete".utf8).write(to: interruptedMetadata)
+        let recovered = try store.history().first { $0.id == interrupted.id }
+        check(recovered?.status == .interrupted && recovered?.durationSeconds == 1 &&
+              recovered?.gpsMetrics?.accepted == 2 && (recovered?.gpsMetrics?.distanceMeters ?? 0) > 10,
+              "Saved GPS and the same session ID are recovered from the journal")
+        let completed = SessionSummary(startedAt: origin, gpsEnabledAtStart: false, batteryAtStartPercent: 70)
+        let completeLog = try store.makeLog(for: completed)
+        try completeLog.writeStart(completed, systemVersion: "test")
+        var finalSummary = completed
+        finalSummary.status = .finished
+        finalSummary.durationSeconds = 21
+        try completeLog.append("end", finalSummary)
+        try completeLog.checkpoint(finalSummary)
+        completeLog.close()
+        let completeMetadata = store.logURL(for: completed.id).deletingLastPathComponent().appendingPathComponent("summary.json")
+        try Data("incomplete".utf8).write(to: completeMetadata)
+        let restoredFinish = try store.history().first { $0.id == completed.id }
+        check(restoredFinish?.status == .finished && restoredFinish?.durationSeconds == 21,
+              "A durable end record restores completed state after summary corruption")
         check(restored.matches("спот") && restored.matches("9 м²") && restored.matches("twintip"), "Search includes setup")
         check(SessionSetup(spot: String(repeating: "я", count: 200)).cleaned.spot.count == 100, "Unicode length limit")
         var test = restored; test.id = UUID(); test.setup?.sport = .groundTest

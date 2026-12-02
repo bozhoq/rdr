@@ -3,7 +3,7 @@ import PhotosUI
 import ImageIO
 import Security
 
-enum RiderDestination: Hashable { case statistics, session(UUID) }
+enum RiderDestination: Hashable { case statistics, session(UUID), invited(String) }
 
 private struct RiderPublication: Codable {
     let name: String
@@ -16,6 +16,7 @@ private struct RiderPublication: Codable {
     var recordsPublic: Bool? = nil
     var birthday: String? = nil
     var showBirthday: Bool? = nil
+    var profileSetupComplete: Bool? = nil
     var premium: Bool? = nil
     var secrets: [RiderMission]? = nil
 }
@@ -130,11 +131,9 @@ enum RiderCommunity {
         return URLSession(configuration: configuration, delegate: lanTrust, delegateQueue: nil)
     }()
 
-    static func localPhoto(_ url: URL) async -> Data? {
-        guard lanTrust?.matches(url) == true,
-              let (data, response) = try? await networkSession.data(from: url),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              data.count <= 390_000 else { return nil }
+    static func photo(for post: UUID) async throws -> Data {
+        let data = try await requestData("posts/\(post.uuidString.lowercased())/photo", method: "GET", body: nil)
+        guard !data.isEmpty, data.count <= 390_000 else { throw URLError(.cannotDecodeContentData) }
         return data
     }
 
@@ -165,6 +164,7 @@ enum RiderCommunity {
         let avatar: Data?
         let birthday: String?
         let showBirthday: Bool?
+        let profileSetupPending: Bool?
     }
 
 
@@ -349,7 +349,7 @@ enum RiderCommunity {
     }
 
     static func attachment(for message: UUID, with peer: String) async throws -> Data {
-        try await requestData("messages/\(peer)/\(message.uuidString.lowercased())/attachment", method: "GET", body: nil)
+        try await requestData("messages/\(peer)/\(message.uuidString.lowercased())/attachment", method: "GET", body: nil, timeout: 60)
     }
 
     static func sendMessage(to peer: String, id: UUID, text: String, post: UUID?,
@@ -418,15 +418,20 @@ enum RiderCommunity {
         let statusCode = (response as? HTTPURLResponse)?.statusCode
         if statusCode == 409 { throw Rejection.conflict }
         if statusCode == 403 { throw Rejection.forbidden }
-        if statusCode == 404 && path.hasPrefix("sos/") { throw Rejection.notFound }
+        if statusCode == 404 && (path.hasPrefix("sos/") || (path.hasPrefix("stories/") && path.hasSuffix("/media"))) {
+            throw Rejection.notFound
+        }
         guard statusCode == 200 else { throw URLError(.badServerResponse) }
         return data
     }
 }
 
 struct RiderProfileView: View {
+    var startsInEditor = false
+    @State private var openedStartEditor = false
     @EnvironmentObject private var social: RiderSocialStore
     @ObservedObject var recorder: SessionRecorder
+    var importOffline: (() -> Void)? = nil
     @AppStorage("rider.profileName") private var name = "Райдер"
     @AppStorage("rider.username") private var username = ""
     @AppStorage("rider.profileBio") private var bio = ""
@@ -441,6 +446,7 @@ struct RiderProfileView: View {
     @State private var draftBio = ""
     @State private var draftPhoto = Data()
     @State private var editorPicker: PhotosPickerItem?
+    @State private var draftPublicProfile = true
     @AppStorage("rider.birthDay") private var birthDay = ""
     @AppStorage("rider.birthVisible") private var birthVisible = false
     @State private var draftBirth = Date()
@@ -485,6 +491,25 @@ struct RiderProfileView: View {
                 RiderProfileRecords(totals: totals,
                                     distance: RiderPublicRide.summaries(in: recorder.history).compactMap(\.distance).max(),
                                     locked: mine?.profile.recordsPublic == false)
+                if let importOffline {
+                    Button("Перенести офлайн-каталки", systemImage: "square.and.arrow.down", action: importOffline)
+                        .buttonStyle(.bordered)
+                }
+                let drafts = social.posts.filter { $0.published != true && $0.sourceID == nil }
+                if !drafts.isEmpty {
+                    NavigationLink {
+                        List(drafts) { draft in
+                            NavigationLink {
+                                RiderPostDetail(original: draft, author: name, username: username, avatar: photo,
+                                                editable: true)
+                            } label: {
+                                Text(draft.deletionDescription).lineLimit(2)
+                            }
+                        }.navigationTitle("Черновики")
+                    } label: {
+                        Label("Черновики · \(drafts.count)", systemImage: "doc")
+                    }.buttonStyle(.bordered)
+                }
                 posts
             }
             .padding(12)
@@ -562,7 +587,13 @@ struct RiderProfileView: View {
                     }
             }
         }
-        .task { await loadProfile() }
+        .task {
+            await loadProfile()
+            if startsInEditor && !openedStartEditor && !Task.isCancelled {
+                openedStartEditor = true
+                openEditor()
+            }
+        }
         .refreshable { await loadProfile() }
         .onChange(of: social.follows) { _, _ in Task { await loadProfile() } }
         .sheet(isPresented: $editing) { profileEditor }
@@ -635,7 +666,11 @@ struct RiderProfileView: View {
                         }
                     } label: { Label("День рождения", systemImage: "birthday.cake") }
                     NavigationLink { RiderAccountAccessSettings(recorder: recorder) } label: { Label("Способы входа", systemImage: "key") }
-                    NavigationLink { RiderPhoneSettings() } label: { Label("Номер телефона", systemImage: "phone.fill") }
+                }
+                Section {
+                    privacyProfileToggle
+                } footer: {
+                    Text("Публичный профиль виден другим райдерам в поиске и рекомендациях.")
                 }
                 Section {
                     NavigationLink { RiderAlertSettings() } label: { Label("Уведомления и звуки", systemImage: "bell.badge.fill") }
@@ -673,7 +708,7 @@ struct RiderProfileView: View {
                     Button {
                         Task {
                             if RiderCommunity.endpoint != nil {
-                                guard await saveProfile(publicProfile: mine?.profile.publicProfile ?? false,
+                                guard await saveProfile(publicProfile: draftPublicProfile,
                                     statsPublic: mine?.profile.statsPublic ?? false,
                                     handle: cleanedUsername, fromEditor: true) else { return }
                             } else { username = cleanedUsername }
@@ -687,6 +722,27 @@ struct RiderProfileView: View {
                 }
             }.interactiveDismissDisabled(savingProfile)
         }
+    }
+
+    @ViewBuilder private var privacyProfileToggle: some View {
+        if RiderCommunity.endpoint != nil {
+            Toggle("Публичный профиль", isOn: $draftPublicProfile)
+        }
+    }
+
+    private func openEditor() {
+        draftName = name
+        draftBio = bio
+        draftPhoto = photo
+        editorPicker = nil
+        draftUsername = username
+        draftPublicProfile = mine.map { $0.profile.publicProfile ?? true } ?? startsInEditor
+        let saved = mine?.profile.birthday ?? birthDay
+        hasBirth = !saved.isEmpty
+        draftBirth = Self.birthFormat.date(from: saved) ?? Date()
+        visibleBirth = mine?.profile.showBirthday ?? birthVisible
+        profileError = nil
+        editing = true
     }
 
     private func profile(rank: RiderRank) -> some View {
@@ -709,15 +765,7 @@ struct RiderProfileView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Уровень \(rank.rawValue)")
-                    Button {
-                        draftName = name; draftBio = bio; draftPhoto = photo; editorPicker = nil
-                        let saved = mine?.profile.birthday ?? birthDay
-                        hasBirth = !saved.isEmpty; draftBirth = Self.birthFormat.date(from: saved) ?? Date()
-                        visibleBirth = mine?.profile.showBirthday ?? birthVisible
-                        draftUsername = username
-                        profileError = nil
-                        editing = true
-                    } label: {
+                    Button(action: openEditor) {
                         RiderCompactAction(icon: "pencil")
                     }
                     .buttonStyle(.plain)
@@ -744,7 +792,7 @@ struct RiderProfileView: View {
                     RiderCompactAction(icon: "clock.arrow.circlepath")
                 }.accessibilityLabel("История каталок")
                 NavigationLink {
-                    RiderAnalytics(title: "Личная статистика", rides: RiderPublicRide.summaries(in: recorder.history))
+                    RiderPersonalAnalytics(recorder: recorder)
                 } label: {
                     RiderCompactAction(icon: "chart.bar.xaxis")
                 }.accessibilityLabel("Личная статистика")
@@ -823,6 +871,7 @@ struct RiderProfileView: View {
                 let result: CommunityState = try await RiderCommunity.decode(
                     "me", method: "PATCH", body: JSONEncoder().encode(flags))
                 mine = result.mine
+                if let profile { draftPublicProfile = profile }
                 social.statisticsRefresh += 1
                 if records != nil { social.statisticsSynced += 1 }
                 await social.refreshReposts()
@@ -846,6 +895,7 @@ struct RiderProfileView: View {
                                        bio: fromEditor ? draftBio : bio, totals: RiderTotals([]), avatar: image.isEmpty ? nil : image,
                                        publicProfile: publicProfile, statsPublic: statsPublic, recordsPublic: recordsPublic)
         if fromEditor {
+            payload.profileSetupComplete = true
             payload.birthday = hasBirth ? Self.birthFormat.string(from: draftBirth) : ""
             payload.showBirthday = hasBirth && visibleBirth
         }
@@ -1099,7 +1149,7 @@ private struct RiderProfileGallery: View {
             RiderFeedCard(post: post, author: item.remote?.author ?? name, username: item.remote?.username ?? username,
                           avatar: item.remote?.avatar ?? avatar, editable: isMine && item.post.sourceID == nil,
                           entry: item.remote, opensPost: false,
-                          onConversation: { conversation = $0 })
+                          onConversation: { conversation = $0 }, zoomsPhoto: true)
         }
     }
 

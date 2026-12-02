@@ -1,5 +1,6 @@
 import CoreTransferable
 import Foundation
+import Network
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -16,6 +17,14 @@ extension EnvironmentValues {
 }
 
 enum RiderLocalAccount {
+    static let offlineSessions = URL.applicationSupportDirectory
+        .appendingPathComponent("RiderOfflineSessions", isDirectory: true)
+
+    static var hasOfflineSessions: Bool {
+        let entries = try? FileManager.default.contentsOfDirectory(atPath: offlineSessions.path)
+        return entries?.contains { UUID(uuidString: $0) != nil } == true
+    }
+
     static func directory(_ name: String) -> URL {
         let defaults = UserDefaults.standard
         let base = URL.applicationSupportDirectory
@@ -62,7 +71,15 @@ struct SessionApp: App {
     @UIApplicationDelegateAdaptor(RiderSOSAppDelegate.self) private var sosDelegate
     @ObservedObject private var sos = RiderSOSService.shared
     @Environment(\.scenePhase) private var scenePhase
+    @State private var startupProfileSetup = false
+    @State private var invitedRider: String?
     @State private var recorder = SessionRecorder(root: RiderLocalAccount.directory("Sessions"))
+    @State private var offlineRecorder: SessionRecorder?
+    @State private var recordingOffline = false
+    @State private var connectionAvailable: Bool?
+    @State private var offeringOfflineImport = false
+    @State private var offlineImportError = false
+    @State private var hasOfflineHistory = RiderLocalAccount.hasOfflineSessions
     @AppStorage("rider.accountNeedsSignIn") private var needsSignIn = false
     @AppStorage("rider.accountID") private var accountID = ""
     @AppStorage("rider.registrationComplete") private var registrationComplete = false
@@ -77,39 +94,58 @@ struct SessionApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if needsSignIn {
+                if recordingOffline, let offlineRecorder {
+                    RiderOfflineRide(recorder: offlineRecorder, canSignIn: connectionAvailable != false, signIn: leaveOffline)
+                } else if needsSignIn {
                     RiderSignInView(onDone: activate)
                         .tint(RiderTheme.accent)
                 } else if RiderCommunity.endpoint != nil && !registrationComplete {
                     ProgressView()
                 } else {
-                    Tabs(recorder: recorder).id(accountID)
+                    Tabs(recorder: recorder, startupProfileSetup: startupProfileSetup, invitedRider: $invitedRider,
+                         importOffline: hasOfflineHistory ? { offeringOfflineImport = true } : nil).id(accountID)
                 }
             }
+                .onOpenURL { url in
+                    let id = url.lastPathComponent
+                    guard url.scheme == "rider-profile", url.host == "open",
+                          id.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else { return }
+                    invitedRider = id
+                }
                 .environment(\.locale, Locale(identifier: "ru_RU"))
                 .background(RiderWindowAppearance(theme: theme).frame(width: 0, height: 0))
                 .environment(\.dynamicTypeSize, chosenSize)
-                .onChange(of: scenePhase) { _, phase in recorder.sceneChanged(phase) }
-                .task(id: scenePhase == .active && !needsSignIn) {
-                    guard scenePhase == .active, !needsSignIn, RiderCommunity.endpoint != nil else { return }
+                .onChange(of: scenePhase) { _, phase in
+                    if recordingOffline { offlineRecorder?.sceneChanged(phase) }
+                    else { recorder.sceneChanged(phase) }
+                }
+                .onChange(of: needsSignIn) { _, _ in
+                    if connectionAvailable == false { enterLocalRecording() }
+                }
+                .task {
+                    guard RiderCommunity.endpoint != nil else { return }
+                    await monitorConnection()
+                }
+                .task(id: scenePhase == .active && !needsSignIn && !recordingOffline) {
+                    guard scenePhase == .active, !needsSignIn, !recordingOffline, RiderCommunity.endpoint != nil else { return }
                     await sos.refreshAuthorization()
                     while !Task.isCancelled {
                         if sos.available { recorder.refreshSOSFix() }
-                        do { try await Task.sleep(for: .seconds(RiderCommunity.usesLANTrust ? 20 : 55)) }
+                        do { try await Task.sleep(for: .seconds(sos.foregroundMode ? 20 : 55)) }
                         catch { break }
                     }
                 }
-                .task(id: scenePhase == .active && !needsSignIn) {
-                    guard scenePhase == .active, !needsSignIn, RiderCommunity.usesLANTrust else { return }
+                .task(id: scenePhase == .active && !needsSignIn && !recordingOffline && sos.foregroundMode) {
+                    guard scenePhase == .active, !needsSignIn, !recordingOffline, sos.foregroundMode else { return }
                     while !Task.isCancelled {
                         await sos.pollForeground()
                         do { try await Task.sleep(for: .seconds(3)) } catch { return }
                     }
                 }
-                .task(id: scenePhase == .active && !needsSignIn) {
-                    guard scenePhase == .active, !needsSignIn, RiderCommunity.endpoint != nil,
+                .task(id: scenePhase == .active && !needsSignIn && !recordingOffline) {
+                    guard scenePhase == .active, !needsSignIn, !recordingOffline, RiderCommunity.endpoint != nil,
                           !registrationComplete || accountID.isEmpty else { return }
-                    for _ in 0..<3 {
+                    for attempt in 0..<3 {
                         do {
                             let status: RiderCommunity.Registration = try await RiderCommunity.decode("registration")
                             guard !Task.isCancelled, !needsSignIn else { return }
@@ -117,13 +153,20 @@ struct SessionApp: App {
                             else { activate(status) }
                             return
                         } catch {
-                            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                            guard !Task.isCancelled else { return }
+                            if Self.isUnreachable(error) {
+                                enterLocalRecording()
+                                return
+                            }
+                            if attempt < 2 {
+                                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                            }
                         }
                     }
                     if !Task.isCancelled && !registrationComplete { needsSignIn = true }
                 }
-                .task(id: scenePhase == .active && !needsSignIn && RiderCommunity.endpoint != nil) {
-                    guard scenePhase == .active, !needsSignIn, RiderCommunity.endpoint != nil else { return }
+                .task(id: scenePhase == .active && !needsSignIn && !recordingOffline && RiderCommunity.endpoint != nil) {
+                    guard scenePhase == .active, !needsSignIn, !recordingOffline, RiderCommunity.endpoint != nil else { return }
                     while !Task.isCancelled {
                         await sos.pollOutgoing()
                         do { try await Task.sleep(for: .seconds(4)) } catch { return }
@@ -138,19 +181,81 @@ struct SessionApp: App {
                 .fullScreenCover(isPresented: $sos.showingOutgoing) {
                     RiderSOSOutgoing()
                 }
+                .alert("Перенести офлайн-каталки в этот профиль?", isPresented: $offeringOfflineImport) {
+                    Button("Перенести", action: importOfflineRides)
+                    Button("Позже", role: .cancel) {}
+                } message: {
+                    Text("Каталки появятся в истории Rider. Пост можно создать из любой перенесённой каталки.")
+                }
+                .alert("Часть каталок осталась на iPhone", isPresented: $offlineImportError) {
+                    Button("Повторить", action: importOfflineRides)
+                    Button("Закрыть", role: .cancel) {}
+                }
         }
     }
 
+    private func monitorConnection() async {
+        let monitor = NWPathMonitor()
+        let updates = AsyncStream<Bool>(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            monitor.pathUpdateHandler = { continuation.yield($0.status == .satisfied) }
+            continuation.onTermination = { _ in monitor.cancel() }
+            monitor.start(queue: DispatchQueue(label: "rider.connection"))
+        }
+        for await online in updates {
+            connectionAvailable = online
+            if !online { enterLocalRecording() }
+        }
+    }
+
+    private static func isUnreachable(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        return [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
+                .cannotConnectToHost, .dnsLookupFailed].contains(error.code)
+    }
+
+    private func enterLocalRecording() {
+        guard !registrationComplete, !recordingOffline else { return }
+        if offlineRecorder == nil {
+            offlineRecorder = SessionRecorder(root: RiderLocalAccount.offlineSessions, localOnly: true)
+        }
+        recordingOffline = true
+    }
+
+    private func leaveOffline() {
+        if !registrationComplete { needsSignIn = true }
+        recordingOffline = false
+    }
+
+    private func importOfflineRides() {
+        let source = SessionStore(root: RiderLocalAccount.offlineSessions)
+        let imported = recorder.importOfflineRides(from: source)
+        hasOfflineHistory = RiderLocalAccount.hasOfflineSessions
+        offlineImportError = !imported || hasOfflineHistory
+        offlineRecorder = nil
+    }
+
     private func activate(_ status: RiderCommunity.Registration) {
+        guard !recordingOffline else { return }
         if let id = status.profileID {
             let old = RiderLocalAccount.directory("Sessions")
             RiderLocalAccount.identify(id)
+            let offered = "rider.profileSetupOffered." + id
+            if status.profileSetupPending == true, !UserDefaults.standard.bool(forKey: offered) {
+                startupProfileSetup = true
+                UserDefaults.standard.set(true, forKey: offered)
+            } else {
+                startupProfileSetup = false
+            }
             let new = RiderLocalAccount.directory("Sessions")
             if old != new { recorder = SessionRecorder(root: new) }
         }
         if needsSignIn || !registrationComplete { RiderLocalAccount.restoreProfile(status) }
         registrationComplete = true
         needsSignIn = false
+        if status.profileID != nil && !offeringOfflineImport {
+            hasOfflineHistory = RiderLocalAccount.hasOfflineSessions
+            offeringOfflineImport = hasOfflineHistory
+        }
     }
 
 }
@@ -202,11 +307,22 @@ private struct Tabs: View {
         let refreshWindow: Int
     }
     @ObservedObject var recorder: SessionRecorder
-    @State private var selectedTab = Tab.record
+    @State private var selectedTab: Tab
+    let startupProfileSetup: Bool
+    let importOffline: (() -> Void)?
+    @Binding var invitedRider: String?
     @AppStorage("rider.profilePhoto") private var profilePhoto = Data()
     @State private var tabAvatar: UIImage?
     @State private var riderPath: [RiderDestination] = []
     @StateObject private var social = RiderSocialStore()
+
+    init(recorder: SessionRecorder, startupProfileSetup: Bool, invitedRider: Binding<String?>, importOffline: (() -> Void)?) {
+        self.recorder = recorder
+        self.startupProfileSetup = startupProfileSetup
+        self.importOffline = importOffline
+        _invitedRider = invitedRider
+        _selectedTab = State(initialValue: startupProfileSetup ? .rider : .record)
+    }
 
     private static func avatarIcon(_ data: Data) -> UIImage? {
         guard !data.isEmpty, let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
@@ -321,10 +437,11 @@ private struct Tabs: View {
                 .tag(Tab.tops)
 
             NavigationStack(path: $riderPath) {
-                RiderProfileView(recorder: recorder)
+                RiderProfileView(startsInEditor: startupProfileSetup, recorder: recorder, importOffline: importOffline)
                     .navigationDestination(for: RiderDestination.self) { destination in
                         switch destination {
                         case .statistics: PersonalStatsView(recorder: recorder)
+                        case let .invited(id): RiderPublicProfileView(id: id)
                         case let .session(id):
                             if let session = recorder.history.first(where: { $0.id == id }) {
                                 SessionDetail(recorder: recorder, originalSession: session)
@@ -346,6 +463,12 @@ private struct Tabs: View {
         }
         .onChange(of: profilePhoto, initial: true) { _, data in
             tabAvatar = Self.avatarIcon(data)
+        }
+        .onChange(of: invitedRider, initial: true) { _, id in
+            guard let id else { return }
+            invitedRider = nil
+            riderPath = id == UserDefaults.standard.string(forKey: "rider.accountID") ? [] : [.invited(id)]
+            selectedTab = .rider
         }
         .background { statisticsMonitor }
         .overlay {
@@ -462,9 +585,86 @@ struct GearPresetEditor: View {
     }
 }
 
+private struct RiderOfflineRide: View {
+    @ObservedObject var recorder: SessionRecorder
+    let canSignIn: Bool
+    let signIn: () -> Void
+    @State private var path: [UUID] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            VStack(spacing: 0) {
+                if recorder.live == nil {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            NavigationLink("История на iPhone") { history }
+                            Spacer()
+                            if canSignIn {
+                                Button("Войти", action: signIn).disabled(recorder.analyzingSessionID != nil)
+                            }
+                        }.font(.subheadline)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                }
+                RecordingView(recorder: recorder, showsSOS: false) {
+                    guard let id = recorder.live?.id else { return }
+                    recorder.stop()
+                    if recorder.history.contains(where: { $0.id == id }) { path.append(id) }
+                }
+            }
+            .background(RiderTheme.canvas.ignoresSafeArea())
+            .navigationDestination(for: UUID.self) { id in
+                if let session = recorder.history.first(where: { $0.id == id }) {
+                    SessionDetail(recorder: recorder, originalSession: session, canPublish: false)
+                        .toolbar(.visible, for: .navigationBar)
+                        .safeAreaInset(edge: .bottom) {
+                            Group {
+                                if canSignIn {
+                                    Button("Войти, чтобы поделиться", action: signIn)
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(recorder.analyzingSessionID != nil)
+                                } else {
+                                    Label("Сохранено на iPhone", systemImage: "checkmark.circle")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(8)
+                            .background(RiderTheme.canvas)
+                        }
+                }
+            }
+        }
+        .tint(RiderTheme.accent)
+        .alert("Rider", isPresented: Binding(
+            get: { recorder.errorMessage != nil },
+            set: { if !$0 { recorder.errorMessage = nil } }
+        )) {
+            Button("Понятно", role: .cancel) {}
+        } message: {
+            Text(recorder.errorMessage ?? "")
+        }
+    }
+
+    private var history: some View {
+        List {
+            if recorder.history.isEmpty { Text("Пока нет сохранённых каталок").foregroundStyle(.secondary) }
+            ForEach(recorder.history) { session in
+                NavigationLink(value: session.id) {
+                    Text(session.startedAt.formatted(date: .abbreviated, time: .shortened))
+                }
+            }
+        }
+        .navigationTitle("Каталки на iPhone")
+        .toolbar(.visible, for: .navigationBar)
+    }
+}
+
 private struct RecordingView: View {
     @Environment(\.openURL) private var openURL
     @ObservedObject var recorder: SessionRecorder
+    var showsSOS = true
     let onStop: () -> Void
     @State private var device = RecordingDevice.phone
     @State private var choosingSpot = false
@@ -552,7 +752,9 @@ private struct RecordingView: View {
             VStack(alignment: .leading, spacing: 24) {
                 RDRWordmark()
                     .frame(maxWidth: .infinity)
-                    .overlay(alignment: .trailing) { RiderSOSStatusButton(recorder: recorder) }
+                    .overlay(alignment: .trailing) {
+                        if showsSOS { RiderSOSStatusButton(recorder: recorder) }
+                    }
 
                 VStack(spacing: 0) {
                     Picker("Спот и ветер", selection: $recorder.automaticConditions) {
@@ -642,7 +844,7 @@ private struct RecordingView: View {
         }
         .background(RiderTheme.canvas.ignoresSafeArea())
         .task {
-            await RiderSOSService.shared.refreshAuthorization(prompt: true)
+            if showsSOS { await RiderSOSService.shared.refreshAuthorization(prompt: true) }
             if RiderCommunity.endpoint != nil, recorder.locationAuthorized, recorder.usableFix == nil {
                 recorder.locateSpot()
             }
@@ -1318,6 +1520,7 @@ private struct PersonalStatsView: View {
 struct SessionDetail: View {
     @ObservedObject var recorder: SessionRecorder
     let originalSession: SessionSummary
+    var canPublish = true
     @State private var editingNotes = false
     @State private var editingSetup = false
     @State private var setupCopied = false
@@ -1329,7 +1532,7 @@ struct SessionDetail: View {
 
     var body: some View {
         List {
-            if let highlight = RiderSessionHighlight.best(for: session, history: recorder.history) {
+            if canPublish, let highlight = RiderSessionHighlight.best(for: session, history: recorder.history) {
                 RiderSessionFinish(session: session, highlight: highlight, recorder: recorder,
                                    unlocked: RiderMission.firstCompletions(in: recorder.history).contains { $0.id == session.id })
                     .listRowBackground(Color.clear)

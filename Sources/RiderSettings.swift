@@ -100,13 +100,14 @@ struct RiderAppearanceSettings: View {
     }
 }
 enum RiderAlertKind: String, CaseIterable {
-    case message, sos, reply, comment, follow, reaction, repost, sound, vibrate, preview
+    case message, sos, reply, comment, mention, follow, reaction, repost, sound, vibrate, preview
     var title: String {
         switch self {
         case .message: return "Сообщения"
         case .sos: return "Сигналы SOS рядом"
         case .reply: return "Ответы на ваши комментарии"
         case .comment: return "Комментарии под постами"
+        case .mention: return "Упоминания в публикациях"
         case .follow: return "Новые подписчики"
         case .reaction: return "Шаки"
         case .repost: return "Репосты"
@@ -133,7 +134,7 @@ struct RiderAlertSettings: View {
     var body: some View {
         Form {
             Section("Оповещения") {
-                ForEach([RiderAlertKind.message, .sos, .reply, .comment, .follow, .reaction, .repost], id: \.self) { RiderAlertRow($0) }
+                ForEach([RiderAlertKind.message, .sos, .reply, .comment, .mention, .follow, .reaction, .repost], id: \.self) { RiderAlertRow($0) }
             }
             Section("Звук и предпросмотр") {
                 ForEach([RiderAlertKind.sound, .vibrate, .preview], id: \.self) { RiderAlertRow($0) }
@@ -183,7 +184,8 @@ struct RiderSocialAlerts: ViewModifier {
                     self.banner = nil
                     showDestination = true
                 } label: {
-                    Label(RiderAlertKind.preview.enabled ? kind.title + " · " + banner.name : kind.title,
+                        let title = kind == .mention ? "Тебя отметили в публикации" : kind.title
+                        Label(RiderAlertKind.preview.enabled ? title + " · " + banner.name : title,
                           systemImage: kind == .message ? "bubble.left.fill" : "bell.fill")
                         .font(.subheadline.weight(.semibold)).padding(12).background(.regularMaterial, in: Capsule())
                 }.padding(8)
@@ -237,7 +239,8 @@ struct RiderSocialAlerts: ViewModifier {
                         if RiderAlertKind.vibrate.enabled { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
                     }
                 }
-                if RiderCommunity.usesLANTrust, let events: [Alert] = try? await RiderCommunity.decode("people/alerts") {
+                if (RiderSOSService.shared.foregroundMode || !RiderSOSService.shared.hasPushRegistration),
+                   let events: [Alert] = try? await RiderCommunity.decode("people/alerts") {
                     if Task.isCancelled { return }
                     if let previous = latest, let event = events.first(where: { $0.id > previous && prefs[$0.kind] == true }) {
                         banner = event

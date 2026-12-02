@@ -360,6 +360,8 @@ private struct RiderStorySlide: View {
     @State private var startedAt: TimeInterval?
     @State private var ready = false
     @State private var failed = false
+    @State private var unavailable = false
+    @State private var loadAttempt = 0
     @State private var confirmDelete = false
     @State private var deleting = false
     @State private var showingViewers = false
@@ -394,7 +396,7 @@ private struct RiderStorySlide: View {
         .foregroundStyle(.white)
         .tint(.white)
         .preferredColorScheme(.dark)
-        .task { await load() }
+        .task(id: loadAttempt) { await load() }
         .onChange(of: playing, initial: true) { _, active in updatePlayback(active) }
         .task(id: startedAt) {
             guard let startedAt, playing else { return }
@@ -426,9 +428,21 @@ private struct RiderStorySlide: View {
                 Image(uiImage: image).resizable().scaledToFit().allowsHitTesting(false)
             }
             if !ready && !failed { ProgressView().tint(.white).allowsHitTesting(false) }
-            if failed { Text("История недоступна").allowsHitTesting(false) }
             storyControls
                 .allowsHitTesting(!changingLike && !sending && !deleting)
+            if unavailable {
+                Text("История недоступна").allowsHitTesting(false)
+            } else if failed {
+                VStack(spacing: 8) {
+                    Text("Не удалось загрузить историю").font(.subheadline)
+                    Button("Повторить") {
+                        failed = false
+                        loadAttempt += 1
+                    }.buttonStyle(.bordered)
+                }
+                .padding(12)
+                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
@@ -620,6 +634,8 @@ private struct RiderStorySlide: View {
     }
 
     @MainActor private func load() async {
+        failed = false
+        unavailable = false
         do {
             let data = try await RiderCommunity.storyMedia(story.id)
             try Task.checkCancellation()
@@ -645,6 +661,11 @@ private struct RiderStorySlide: View {
                 Task {
                     let _: [String: Bool]? = try? await RiderCommunity.decode(story.path + "/seen", method: "PUT")
                 }
+            }
+        } catch RiderCommunity.Rejection.notFound {
+            if !Task.isCancelled {
+                unavailable = true
+                failed = true
             }
         } catch {
             if !Task.isCancelled { failed = true }

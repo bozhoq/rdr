@@ -1,6 +1,7 @@
 """WSGI service for opt-in rider cards and optional Yandex route times."""
 import base64
 import hashlib
+import html
 import json
 import math
 import os
@@ -679,6 +680,10 @@ def activity(db, owner):
         SELECT 'follow',f.owner,NULL,f.created_at,f.owner FROM follow_activity f WHERE f.target=?
         UNION ALL
         SELECT 'repost',s.owner,s.post,s.created_at,s.id FROM reposts s JOIN posts r ON r.id=s.post WHERE r.owner=?
+        UNION ALL
+        SELECT 'mention',e.actor,e.post,e.created,e.post FROM rider_alert_events e
+          JOIN posts mentioned ON mentioned.id=e.post JOIN public_profiles visible ON visible.id=mentioned.owner
+          WHERE e.owner=? AND e.kind='mention'
     ) AS a JOIN public_profiles p ON p.id=a.actor
     WHERE a.actor<>?)
     SELECT kind,actor,post,date,document,item_id FROM events
@@ -686,7 +691,7 @@ def activity(db, owner):
       AND NOT EXISTS (SELECT 1 FROM activity_hidden WHERE owner=? AND id=item_id)
     ORDER BY date DESC,actor,item_id LIMIT 60"""
     return [{"kind": kind, "person": rider_card(actor, document), "postID": post, "createdAt": date, "id": key}
-            for kind, actor, post, date, document, key in db.execute(query, (owner,) * 8)]
+            for kind, actor, post, date, document, key in db.execute(query, (owner,) * 9)]
 
 
 def inbox(db, owner):
@@ -913,6 +918,23 @@ def application(env, start_response):
         with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
             db.executescript(rider_identity.SCHEMA)
             return rider_identity.callback(db, env.get("QUERY_STRING",""), start_response)
+    invite = re.fullmatch(r"/riders/([a-f0-9]{64})/invite", path)
+    if invite and method == "GET" and secure:
+        with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
+            db.executescript(SCHEMA)
+            rider = db.execute("SELECT username FROM handles JOIN public_profiles ON id=owner WHERE id=?",
+                               (invite[1],)).fetchone()
+        if not rider:
+            return send("404 Not Found", {"error": "profile unavailable"})
+        target = f"rider-profile://open/{invite[1]}"
+        body = ('<!doctype html><html lang="ru"><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                '<title>Знакомые в Rider</title><main style="margin:12vh auto;max-width:28rem;padding:1rem;font:18px system-ui">'
+                f'<h1>Знакомые в Rider</h1><p>Профиль @{html.escape(rider[0])}</p>'
+                f'<a href="{target}">Открыть профиль в Rider</a></main>').encode()
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"), ("Content-Length",str(len(body))),
+                                  ("Cache-Control","no-store"), ("Referrer-Policy","no-referrer")])
+        return [body]
     view_path = re.fullmatch(r"/posts/([a-fA-F0-9-]{36})/view", path)
     if method == "GET" and view_path:
         try:
@@ -1064,6 +1086,7 @@ def application(env, start_response):
                 verified = db.execute("SELECT 1 FROM login_contacts WHERE owner=?", (owner,)).fetchone() is not None
                 return send("200 OK", {"required": pending, "verified": verified, "profileID": owner if doc else None,
                                        "name": doc.get("name"), "username": doc.get("username"),
+                                       "profileSetupPending": doc.get("profileSetupPending", False),
                                        "bio": doc.get("bio"), "avatar": doc.get("avatar"),
                                        "birthday": doc.get("birthday"), "showBirthday": doc.get("showBirthday")})
             if (path, method) == ("/me", "GET"):
@@ -1107,6 +1130,8 @@ def application(env, start_response):
                     "SELECT 1 FROM login_contacts WHERE owner=?", (owner,)).fetchone():
                     return send("403 Forbidden", {"error":"sign in first"})
                 doc["onboardingPending"] = False
+                if old.get("profileSetupPending") and raw.get("profileSetupComplete") is not True:
+                    doc["profileSetupPending"] = True
                 for key in VISIBILITY_FIELDS:
                     use_registration_default = path == "/registration" and key != "recordsPublic"
                     value = raw.get(key, True if use_registration_default else old.get(key, True))
@@ -1537,6 +1562,7 @@ def application(env, start_response):
                         ON CONFLICT(post) DO UPDATE SET document=excluded.document""", (post_id, equipment))
                 db.execute("""INSERT INTO post_media VALUES (?,?,?) ON CONFLICT(post)
                               DO UPDATE SET section=excluded.section,video=excluded.video""", (post_id, section, video))
+                rider_discovery.post_mentions(db, owner, post_id, caption)
                 return send("200 OK", {"published": True})
             elif (path, method) != ("/riders", "GET"):
                 return send("404 Not Found", {"error": "unknown endpoint"})

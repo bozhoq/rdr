@@ -10,6 +10,39 @@ private struct RiderVoiceMessage: View {
     let elapsed: String?
     let play: () -> Void
     @ScaledMetric(relativeTo: .subheadline) private var rowWidth = RiderChatPlayback.thumbnailDiameter
+
+    var body: some View {
+        RiderTranscribedMessage(url: url, media: .voice) { control in
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 4) {
+                    Button(action: play) {
+                        HStack(spacing: 6) {
+                            Image(systemName: playing ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.system(size: 21))
+                            Text("Голосовое").font(.subheadline.weight(.semibold))
+                                .lineLimit(1).minimumScaleFactor(0.68)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(.interaction, Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(playing ? "Приостановить голосовое" : "Воспроизвести голосовое")
+                    control
+                }
+                .foregroundStyle(RiderTheme.accent)
+                if let elapsed {
+                    Text(elapsed).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: min(220, max(RiderChatPlayback.thumbnailDiameter, rowWidth)), alignment: .leading)
+    }
+}
+
+private struct RiderTranscribedMessage<Content: View>: View {
+    let url: URL
+    let media: RiderSpeechTranscription.Media
+    @ViewBuilder let content: (RiderTranscriptButton) -> Content
     @State private var requested = false
     @State private var expanded = false
     @State private var transcript: String?
@@ -17,25 +50,8 @@ private struct RiderVoiceMessage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 4) {
-                Button(action: play) {
-                    HStack(spacing: 6) {
-                        Image(systemName: playing ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 21))
-                        Text("Голосовое").font(.subheadline.weight(.semibold))
-                            .lineLimit(1).minimumScaleFactor(0.68)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(.interaction, Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(playing ? "Приостановить голосовое" : "Воспроизвести голосовое")
-                transcriptButton
-            }
-            .foregroundStyle(RiderTheme.accent)
-            if let elapsed {
-                Text(elapsed).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+            content(RiderTranscriptButton(media: media, expanded: expanded && transcript != nil,
+                                          busy: requested, action: toggleTranscript))
             if requested {
                 ProgressView("Распознаём речь…").font(.caption)
             } else if expanded, let error {
@@ -44,63 +60,80 @@ private struct RiderVoiceMessage: View {
                 Text(transcript).font(.subheadline).textSelection(.enabled)
             }
         }
-        .frame(width: min(220, max(RiderChatPlayback.thumbnailDiameter, rowWidth)), alignment: .leading)
         .task(id: requested) {
             guard requested else { return }
             defer { requested = false }
             do {
-                let result = try await RiderSpeechTranscription.recognize(url)
+                let result = try await RiderSpeechTranscription.recognize(url, media: media)
                 try Task.checkCancellation()
                 transcript = result
             } catch {
                 if !Task.isCancelled {
                     self.error = (error as? RiderSpeechTranscription.Failure)?.message
-                        ?? "Не удалось расшифровать голосовое. Нажми «А» для повтора."
+                        ?? "Не удалось расшифровать \(media.title). Нажми «А» для повтора."
                 }
             }
         }
     }
 
-    private var transcriptButton: some View {
-        Button {
-            if transcript != nil {
-                expanded.toggle()
-            } else {
-                error = nil
-                expanded = true
-                requested = true
-            }
-        } label: {
+    private func toggleTranscript() {
+        if transcript != nil {
+            expanded.toggle()
+        } else {
+            error = nil
+            expanded = true
+            requested = true
+        }
+    }
+}
+
+private struct RiderTranscriptButton: View {
+    static let tapSize: CGFloat = 44
+    let media: RiderSpeechTranscription.Media
+    let expanded: Bool
+    let busy: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
             VStack(spacing: 1) {
                 Text("А").font(.system(size: 13, weight: .bold))
-                Image(systemName: expanded && transcript != nil ? "chevron.up" : "chevron.down")
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .font(.system(size: 8, weight: .semibold))
             }
             .frame(width: 30, height: 30)
+            .foregroundStyle(RiderTheme.accent)
             .background(RiderTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-            .frame(width: 44, height: 44, alignment: .trailing)
+            .frame(width: Self.tapSize, height: Self.tapSize, alignment: .trailing)
             .contentShape(.interaction, Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(requested)
-        .accessibilityLabel(expanded && transcript != nil ? "Свернуть расшифровку" : "Расшифровать голосовое")
+        .disabled(busy)
+        .accessibilityLabel(expanded ? "Свернуть расшифровку" : "Расшифровать \(media.title)")
     }
 }
 
 private enum RiderSpeechTranscription {
+    enum Media {
+        case voice, circle
+
+        var title: String { self == .circle ? "кружочек" : "голосовое" }
+    }
+
     enum Failure: Error {
-        case permission, unavailable, empty
+        case permission, unavailable, noAudio, empty
 
         var message: String {
             switch self {
             case .permission: return "Разреши Rider распознавание речи в настройках iPhone."
             case .unavailable: return "Распознавание русского языка на этом iPhone сейчас недоступно."
-            case .empty: return "В голосовом не удалось разобрать речь."
+            case .noAudio: return "В кружочке нет звуковой дорожки."
+            case .empty: return "Не удалось разобрать речь."
             }
         }
     }
 
-    static func recognize(_ url: URL) async throws -> String {
+    static func recognize(_ url: URL, media: Media) async throws -> String {
         let permission = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
         }
@@ -109,6 +142,29 @@ private enum RiderSpeechTranscription {
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ru-RU")),
               recognizer.supportsOnDeviceRecognition, recognizer.isAvailable else { throw Failure.unavailable }
 
+        switch media {
+        case .voice:
+            return try await recognizeAudio(at: url, with: recognizer)
+        case .circle:
+            let audio = RiderMediaEncoding.temporary("m4a")
+            defer { try? FileManager.default.removeItem(at: audio) }
+            let asset = AVURLAsset(url: url)
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            guard !tracks.isEmpty else { throw Failure.noAudio }
+            try Task.checkCancellation()
+            guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            exporter.outputURL = audio
+            exporter.outputFileType = .m4a
+            await exporter.export()
+            try Task.checkCancellation()
+            guard exporter.status == .completed else { throw exporter.error ?? CocoaError(.fileWriteUnknown) }
+            return try await recognizeAudio(at: audio, with: recognizer)
+        }
+    }
+
+    private static func recognizeAudio(at url: URL, with recognizer: SFSpeechRecognizer) async throws -> String {
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
         let chunkFrames = AVAudioFrameCount(format.sampleRate * 45)
@@ -1203,21 +1259,15 @@ struct RiderChatPlayback: View {
     var body: some View {
         Group {
             if circle {
-                ZStack {
-                    Circle().fill(.black)
-                    if active, let player = playback.player { RiderVideoLayer(player: player) }
-                    else if let poster { Image(uiImage: poster).resizable().scaledToFill() }
-                    if active { progressRing }
-                    if !active || (!playback.playing && scrub == nil) {
-                        Button(action: play) {
-                            Image(systemName: "play.fill").font(.headline)
-                                .padding(14).background(.black.opacity(0.64), in: Circle()).foregroundStyle(.white)
-                        }.buttonStyle(.plain).accessibilityLabel("Смотреть кружочек")
+                let diameter = active ? 270 : Self.thumbnailDiameter
+                let spacing: CGFloat = 4
+                RiderTranscribedMessage(url: url, media: .circle) { control in
+                    HStack(spacing: spacing) {
+                        circlePlayer(diameter: diameter)
+                        control
                     }
                 }
-                .frame(width: active ? 270 : Self.thumbnailDiameter, height: active ? 270 : Self.thumbnailDiameter)
-                .clipShape(Circle())
-                .overlay { Circle().strokeBorder(RiderTheme.accent.opacity(0.78), lineWidth: 2).allowsHitTesting(false) }
+                .frame(width: diameter + spacing + RiderTranscriptButton.tapSize, alignment: .leading)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: active)
                 .task(id: url) { await loadCover() }
                 .onDisappear { stopScrub() }
@@ -1229,6 +1279,24 @@ struct RiderChatPlayback: View {
                                   elapsed: active ? RiderChatPlayer.time(playback.position) : nil, play: play)
             }
         }
+    }
+
+    private func circlePlayer(diameter: CGFloat) -> some View {
+        ZStack {
+            Circle().fill(.black)
+            if active, let player = playback.player { RiderVideoLayer(player: player) }
+            else if let poster { Image(uiImage: poster).resizable().scaledToFill() }
+            if active { progressRing }
+            if !active || (!playback.playing && scrub == nil) {
+                Button(action: play) {
+                    Image(systemName: "play.fill").font(.headline)
+                        .padding(14).background(.black.opacity(0.64), in: Circle()).foregroundStyle(.white)
+                }.buttonStyle(.plain).accessibilityLabel("Смотреть кружочек")
+            }
+        }
+        .frame(width: diameter, height: diameter)
+        .clipShape(Circle())
+        .overlay { Circle().strokeBorder(RiderTheme.accent.opacity(0.78), lineWidth: 2).allowsHitTesting(false) }
     }
 
     private var progressRing: some View {

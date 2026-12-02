@@ -36,6 +36,7 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     private var weatherTask: Task<Void, Never>?
 
     private let store: SessionStore
+    private let localOnly: Bool
     private let motion = CMMotionManager()
     private let altimeter = CMAltimeter()
     private let speech = AVSpeechSynthesizer()
@@ -60,7 +61,9 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     private var approachDetector = ApproachJumpDetector()
     private var pendingRides = RideJumpQueue()
     private var motionClock: Date?
-    private let gearPresetsKey = "rider.gearPresets"
+    private var gearPresetsKey: String { localOnly ? "rider.offline.gearPresets" : "rider.gearPresets" }
+    private var setupKey: String { localOnly ? "rider.offline.sessionSetup" : "rider.sessionSetup" }
+    private var spotsKey: String { localOnly ? "rider.offline.spots" : "rider.spots" }
     private let calibrationKey = "rider.calibrationByPlacement"
     @Published private(set) var motionCheckPercent = 0
     @Published private(set) var pressureCheckSamples = 0
@@ -114,8 +117,10 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         calibrationPresets[effectivePlacement.rawValue]?.usable(at: Date(), systemVersion: UIDevice.current.systemVersion)
     }
 
-    init(root: URL = URL.applicationSupportDirectory.appendingPathComponent("Sessions", isDirectory: true)) {
+    init(root: URL = URL.applicationSupportDirectory.appendingPathComponent("Sessions", isDirectory: true),
+         localOnly: Bool = false) {
         store = SessionStore(root: root)
+        self.localOnly = localOnly
         super.init()
         speech.usesApplicationAudioSession = false
         authorization = location.authorizationStatus
@@ -125,9 +130,9 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         location.distanceFilter = kCLDistanceFilterNone
         location.pausesLocationUpdatesAutomatically = false
         location.showsBackgroundLocationIndicator = true
-        if let data = UserDefaults.standard.data(forKey: "rider.sessionSetup"),
+        if let data = UserDefaults.standard.data(forKey: setupKey),
            let setup = try? JSONDecoder().decode(SessionSetup.self, from: data) { draftSetup = setup.forRecording }
-        let saved = UserDefaults.standard.data(forKey: "rider.spots").flatMap {
+        let saved = UserDefaults.standard.data(forKey: spotsKey).flatMap {
             try? JSONDecoder().decode([RiderSpot].self, from: $0)
         } ?? []
         spots = StarterSpots.merge(saved: saved, catalogue: StarterSpots.load())
@@ -146,7 +151,7 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     func reuseSetup(_ setup: SessionSetup) {
         guard live == nil else { return }
         draftSetup = setup.forRecording
-        if let data = try? JSONEncoder().encode(draftSetup) { UserDefaults.standard.set(data, forKey: "rider.sessionSetup") }
+        if let data = try? JSONEncoder().encode(draftSetup) { UserDefaults.standard.set(data, forKey: setupKey) }
     }
 
     func saveGearPreset(named name: String, equipment: SessionSetup) -> Bool {
@@ -188,7 +193,7 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         updated.append(spot)
         updated.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         guard let data = try? JSONEncoder().encode(updated) else { return false }
-        UserDefaults.standard.set(data, forKey: "rider.spots")
+        UserDefaults.standard.set(data, forKey: spotsKey)
         spots = updated
         if draftSetup.spotID == spot.id {
             var setup = draftSetup
@@ -207,13 +212,13 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         guard spots.contains(where: { $0.id == spot.id && $0.region == nil }) else { return }
         let kept = spots.filter { $0.id != spot.id }
         guard let data = try? JSONEncoder().encode(kept) else { return }
-        UserDefaults.standard.set(data, forKey: "rider.spots")
+        UserDefaults.standard.set(data, forKey: spotsKey)
         spots = kept
         if favoriteSpots.contains(spot.id) { toggleFavorite(spot) }
         if automaticSpotOverride == spot.name { automaticSpotOverride = nil }
         if draftSetup.spotID == spot.id {
             draftSetup.setSpotName("")
-            if let data = try? JSONEncoder().encode(draftSetup) { UserDefaults.standard.set(data, forKey: "rider.sessionSetup") }
+            if let data = try? JSONEncoder().encode(draftSetup) { UserDefaults.standard.set(data, forKey: setupKey) }
         }
     }
 
@@ -399,7 +404,7 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         motionTimeOrigin = sensorStart
         lastLocationTimestamp = nil
         routeFilter = RouteFilter()
-        if let data = try? JSONEncoder().encode(draftSetup.cleaned) { UserDefaults.standard.set(data, forKey: "rider.sessionSetup") }
+        if let data = try? JSONEncoder().encode(draftSetup.cleaned) { UserDefaults.standard.set(data, forKey: setupKey) }
         ridingDetector = RidingJumpDetector()
         verticalSamples.removeAll(keepingCapacity: true)
         lastMarkerAt = nil
@@ -441,6 +446,16 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     func stop() {
         finish(.finished)
+    }
+
+    func importOfflineRides(from source: SessionStore) -> Bool {
+        defer { reloadHistory() }
+        do {
+            try store.importSavedSessions(from: source)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func toggleVoice() {
@@ -756,6 +771,7 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     private func fetchWind(at fix: CLLocation, for id: UUID, started: Date) {
+        guard !localOnly else { return }
         // Forecast grid resolution is coarser than a GPS fix. Send rounded coordinates.
         guard let point = RiderSpot(name: "GPS", latitude: String((fix.coordinate.latitude * 100).rounded() / 100),
                                     longitude: String((fix.coordinate.longitude * 100).rounded() / 100)),
@@ -893,7 +909,7 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     private func reloadHistory() {
         do {
-            history = try store.history().map { saved in
+            history = try store.history(excluding: summary?.id).map { saved in
                 var session = saved
                 if let spot = spots.first(where: { $0.accessPoints != nil && $0.matches(saved.setup) }) {
                     session.setup?.selectSpot(spot)
