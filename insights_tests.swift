@@ -30,6 +30,17 @@ import FoundationXML
               "Rank a spot by total usage across its kits, preserving kit rows")
         check(quietest.map { $0.id.spot } == ["Мыс", "Лагуна", "Лагуна"],
               "Least-used spots first while incomplete rides are excluded")
+        let observations: [Double?] = [133, 135, 148, 360, 1, 180, .nan, -1, nil]
+        let windRides = observations.map { direction in
+            RiderPublicRide(id: UUID(), startedAt: 0, seconds: 900, jumps: 0, height: nil, airtime: nil,
+                           distance: nil, spot: "Межводное", windMS: 7, windDirection: direction)
+        }
+        let frequency = RiderWindFrequency.summarize(windRides)
+        check(frequency.map(\.id) == [3, 0, 4] && frequency.map(\.count) == [3, 2, 1],
+              "Most frequent wind first, folding north at 360 degrees and ignoring invalid directions")
+        check(SpotForecast.compass(135) == "ЮВ" && SpotForecast.windArrow(135) == "↖",
+              "Show the direction from the southeast and the arrow toward the northwest")
+
         let example = RiderStatisticsExample.rides()
         check(example.count == 120 && Set(example.compactMap(\.spot)).count == 4 &&
               Set(example.compactMap(\.kite)).count == 5, "Statistics example has independent spots and kits")

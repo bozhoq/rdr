@@ -918,7 +918,17 @@ class CommunityTests(unittest.TestCase):
         comment = "/comments/" + str(UUID(int=102))
         row = self.call("PUT", path + comment, self.audience, {"text": "Здорово!"})[0]
         self.assertEqual((row["authorID"], row["username"], row["avatar"]), (viewer["id"], "viewer", "/9j/2Q=="))
-        page = self.call("GET", "/riders/rider", self.audience)
+        profile_path = "/riders/" + rider["id"]
+        for metric in ("height", "airtime", "distance", "rank"):
+            with self.subTest(metric=metric):
+                ranking = self.call("POST", "/tops", self.audience, {
+                    "metric": metric, "season": 2026, "withMyPlace": True})
+                leader_id = ranking["leaders"][0]["id"]
+                self.assertEqual(leader_id, rider["id"])
+                ranked_profile = self.call("GET", "/riders/" + leader_id, self.audience)
+                self.assertEqual(ranked_profile["rider"]["id"], leader_id)
+                self.assertEqual(ranked_profile["rides"][0]["seconds"], 900)
+        page = self.call("GET", profile_path, self.audience)
         self.assertEqual(page["points"], 165)
         self.assertEqual(page["distance"], 19)
         self.assertEqual(page["rides"][0]["seconds"], 900)
@@ -933,7 +943,7 @@ class CommunityTests(unittest.TestCase):
 
         self.call("PATCH", "/me", self.me, {"statsPublic": False})
         self.assertEqual(self.call("GET", "/statistics", self.me)["statsPublic"], False)
-        page = self.call("GET", "/riders/rider", self.audience)
+        page = self.call("GET", profile_path, self.audience)
         self.assertEqual(page["points"], 165)
         self.assertEqual(page["distance"], 19)
         self.assertNotIn("rides", page)

@@ -27,13 +27,13 @@ struct RiderStory: Decodable, Identifiable {
 }
 
 struct RiderStoriesStrip: View {
-    @ObservedObject var recorder: SessionRecorder
+    let openSearch: () -> Void
+    let openAuthor: (String) -> Void
     @AppStorage("rider.profilePhoto") private var avatar = Data()
     @Environment(\.scenePhase) private var phase
     @Environment(\.riderOpenOwnProfile) private var openOwnProfile
     @State private var stories: [RiderStory] = []
     @State private var queuedProfile: RiderStory?
-    @State private var authorProfile: String?
     @State private var opened: Deck?
     @State private var composing = false
     @State private var failed = false
@@ -54,7 +54,19 @@ struct RiderStoriesStrip: View {
             }
             HStack(alignment: .center, spacing: 6) {
                 storyStrip
-                RiderPeopleEntry(recorder: recorder)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                Button(action: openSearch) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(RiderTheme.accent)
+                        .frame(width: 44, height: 44)
+                        .background(RiderTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .layoutPriority(1)
+                .accessibilityLabel("Найти райдеров")
             }
         }
         .sheet(isPresented: $composing) {
@@ -65,9 +77,6 @@ struct RiderStoriesStrip: View {
                 queuedProfile = story
                 opened = nil
             }
-        }
-        .navigationDestination(item: $authorProfile) { id in
-            RiderPublicProfileView(id: id)
         }
         .task(id: phase) {
             guard phase == .active else { return }
@@ -135,7 +144,7 @@ struct RiderStoriesStrip: View {
         if let story = queuedProfile {
             queuedProfile = nil
             if story.mine, let openOwnProfile { openOwnProfile() }
-            else { authorProfile = story.author.id }
+            else { openAuthor(story.author.id) }
         }
         Task { await load() }
     }

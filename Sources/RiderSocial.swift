@@ -1582,8 +1582,14 @@ struct RiderFeedView: View {
     @AppStorage("rider.profilePhoto") private var avatar = Data()
     @State private var selection = Feed.following
     @State private var conversation: RiderPerson?
+    @State private var headerDestination: HeaderDestination?
     @State private var entries: [Feed: [RiderFeedEntry]] = [:]
     @State private var failures: Set<Feed> = []
+
+    private enum HeaderDestination: Hashable {
+        case people
+        case storyAuthor(String)
+    }
 
     private enum Feed: String, CaseIterable, Identifiable {
         case following, recommended
@@ -1594,7 +1600,8 @@ struct RiderFeedView: View {
     var body: some View {
         VStack(spacing: 6) {
             if RiderCommunity.endpoint != nil {
-                RiderStoriesStrip(recorder: recorder)
+                RiderStoriesStrip(openSearch: { headerDestination = .people },
+                                  openAuthor: { headerDestination = .storyAuthor($0) })
                     .padding(.horizontal, 12)
                     .padding(.top, 4)
             }
@@ -1610,6 +1617,14 @@ struct RiderFeedView: View {
         .toolbar(.hidden, for: .navigationBar)
         .background(RiderTheme.canvas)
         .navigationDestination(item: $conversation) { RiderThreadView(peer: $0) }
+        .navigationDestination(item: $headerDestination) { destination in
+            switch destination {
+            case .people:
+                RiderPeopleView(recorder: recorder)
+            case let .storyAuthor(id):
+                RiderPublicProfileView(id: id)
+            }
+        }
         .task(id: selection) { await load(selection) }
     }
 
@@ -4055,6 +4070,7 @@ struct RiderTopsView: View {
     @State private var options = RiderTopOptions()
     @State private var followingOnly = false
     @State private var choosingFilters = false
+    @State private var selectedRiderID: String?
     @State private var cached: [CachedRanking] = []
     @State private var requests: [RiderTopFilter: Task<Void, Never>] = [:]
 
@@ -4098,6 +4114,9 @@ struct RiderTopsView: View {
         TimelineView(.everyMinute) { context in
             ranking(at: max(context.date, Date()))
         }
+        .navigationDestination(item: $selectedRiderID) { id in
+            RiderPublicProfileView(id: id)
+        }
     }
 
     private func ranking(at now: Date) -> some View {
@@ -4130,11 +4149,8 @@ struct RiderTopsView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                        if index < 3 {
-                            podiumRow(entry, place: index + 1)
-                        } else {
-                            leaderboardRow(entry, place: index + 1)
-                        }
+                        rankingRow(entry, place: index + 1)
+                            .listRowBackground(index < 3 ? Color.clear : nil)
                     }
                 }
                 if !isLocal {
@@ -4265,6 +4281,28 @@ struct RiderTopsView: View {
         .contentShape(Rectangle())
     }
 
+    @ViewBuilder private func rankingRow(_ entry: RiderTopEntry, place: Int) -> some View {
+        if entry.id == "local" {
+            rankingRowLabel(entry, place: place)
+        } else {
+            Button { selectedRiderID = entry.id } label: {
+                rankingRowLabel(entry, place: place)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Открывает профиль райдера")
+        }
+    }
+
+    @ViewBuilder private func rankingRowLabel(_ entry: RiderTopEntry, place: Int) -> some View {
+        if place <= 3 {
+            podiumRow(entry, place: place)
+        } else {
+            leaderboardRow(entry, place: place)
+        }
+    }
+
     private func podiumRow(_ entry: RiderTopEntry, place: Int) -> some View {
         let medal = place == 1 ? RiderTheme.gold : place == 2 ? RiderTheme.silver : RiderTheme.bronze
         return VStack(alignment: .leading, spacing: 10) {
@@ -4275,16 +4313,16 @@ struct RiderTopsView: View {
                     .background(medal.opacity(0.16), in: Circle())
                     .accessibilityLabel("Место \(place)")
                 RiderAvatar(photo: entry.avatar ?? Data(), size: 42).accessibilityHidden(true)
-                riderName(entry)
+                rankedRiderLabel(entry)
                 scoreValue(entry).font(.title3.bold())
                     .fixedSize(horizontal: true, vertical: false)
                     .multilineTextAlignment(.trailing)
+                profileChevron(entry)
             }
             if score != .rank { recordDetails(entry) }
         }
         .font(.footnote)
         .lagoonCard()
-        .listRowBackground(Color.clear)
     }
 
     @ViewBuilder private func recordDetails(_ entry: RiderTopEntry) -> some View {
@@ -4327,9 +4365,10 @@ struct RiderTopsView: View {
             Text(String(place)).monospacedDigit().foregroundStyle(RiderTheme.accent)
                 .accessibilityLabel("Место \(place)")
             RiderAvatar(photo: entry.avatar ?? Data(), size: 32).accessibilityHidden(true)
-            riderName(entry)
+            rankedRiderLabel(entry)
             scoreValue(entry).font(.headline)
                 .fixedSize(horizontal: true, vertical: false)
+            profileChevron(entry)
         }
     }
 
@@ -4344,12 +4383,12 @@ struct RiderTopsView: View {
         }
     }
 
-    @ViewBuilder private func riderName(_ entry: RiderTopEntry) -> some View {
-        if entry.id == "local" {
-            rankedRiderLabel(entry)
-        } else {
-            NavigationLink { RiderPublicProfileView(id: entry.id) } label: { rankedRiderLabel(entry) }
-                .buttonStyle(.plain)
+    @ViewBuilder private func profileChevron(_ entry: RiderTopEntry) -> some View {
+        if entry.id != "local" {
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(RiderTheme.accent)
+                .accessibilityHidden(true)
         }
     }
 

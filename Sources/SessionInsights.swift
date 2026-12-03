@@ -85,6 +85,21 @@ struct RiderPublicRide: Codable, Equatable, Identifiable {
     }
 }
 
+struct RiderWindFrequency: Identifiable {
+    let id: Int
+    let count: Int
+
+    static func summarize(_ rides: [RiderPublicRide]) -> [Self] {
+        let groups = Dictionary(grouping: rides.compactMap { SpotForecast.windSector($0.windDirection) }, by: { $0 })
+        return groups.map { sector, samples in
+            Self(id: sector, count: samples.count)
+        }.sorted { first, second in
+            if first.count != second.count { return first.count > second.count }
+            return first.id < second.id
+        }
+    }
+}
+
 enum RiderKitSpotOrder: String, CaseIterable, Identifiable {
     case mostTime = "Сначала больше наката"
     case leastTime = "Сначала меньше наката"
@@ -1297,9 +1312,14 @@ struct SpotForecast: Decodable {
         }.sorted { $0.time < $1.time }
     }
 
+    static func windSector(_ direction: Double?) -> Int? {
+        guard let direction, direction.isFinite, (0...360).contains(direction) else { return nil }
+        return Int((direction / 45).rounded()) % 8
+    }
+
     static func windArrow(_ direction: Double?) -> String {
-        guard let direction, direction.isFinite, (0...360).contains(direction) else { return "—" }
-        return ["↓","↙","←","↖","↑","↗","→","↘"][Int((direction / 45).rounded()) % 8]
+        guard let sector = windSector(direction) else { return "—" }
+        return ["↓","↙","←","↖","↑","↗","→","↘"][sector]
     }
 
     static func shoreWind(from direction: Double?, waterBearing: Int?) -> String? {
@@ -1508,9 +1528,8 @@ struct SpotForecast: Decodable {
     }
 
     static func compass(_ direction: Double?) -> String {
-        guard let direction, direction.isFinite, (0...360).contains(direction) else { return "—" }
-        let points = ["С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"]
-        return points[Int((direction / 45).rounded()) % points.count]
+        guard let sector = windSector(direction) else { return "—" }
+        return ["С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"][sector]
     }
 }
 

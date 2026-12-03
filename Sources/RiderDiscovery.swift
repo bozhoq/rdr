@@ -163,26 +163,7 @@ struct RiderMentionSuggestions: View {
     }
 }
 
-struct RiderPeopleEntry: View {
-    @ObservedObject var recorder: SessionRecorder
-
-    var body: some View {
-        NavigationLink {
-            RiderPeopleView(recorder: recorder)
-        } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(RiderTheme.accent)
-                .frame(width: 44, height: 44)
-                .background(RiderTheme.surface, in: RoundedRectangle(cornerRadius: 12))
-                .contentShape(.interaction, Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Найти райдеров")
-    }
-}
-
-private struct RiderPeopleView: View {
+struct RiderPeopleView: View {
     @ObservedObject var recorder: SessionRecorder
     @State private var query = ""
     @State private var page: RiderDirectory?

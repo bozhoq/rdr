@@ -103,6 +103,13 @@ private struct RideFilter: Equatable {
 
     var count: Int { values.count + (period == .all ? 0 : 1) }
 
+    func withDefaultSpot(_ spot: String?) -> Self {
+        guard values[.spot] == nil, let spot else { return self }
+        var result = self
+        result.values[.spot] = spot
+        return result
+    }
+
     func apply(to rides: [RiderPublicRide], excluding axis: RideDimension? = nil, at date: Date = Date()) -> [RiderPublicRide] {
         let cutoff = period.days.flatMap { Calendar.current.date(byAdding: .day, value: -$0, to: date) }
         return rides.filter { ride in
@@ -145,10 +152,9 @@ struct RiderPersonalAnalytics: View {
                     ContentUnavailableView("Нет каталок", systemImage: "chart.bar",
                                            description: Text("Статистика появится после завершённой каталки."))
                 } else {
-                    RiderStatisticsHighlights(rides: rides)
-                    overview(rides)
-                    RiderStatisticsTrends(rides: rides)
-                    RiderStatisticsExplorer(rides: rides)
+                    RiderStatisticsFeed(rides: rides, includesPersonalCards: true) { card, pin in
+                        overview(card, rides: rides, pin: pin)
+                    }
                 }
             }
             .padding(14)
@@ -162,40 +168,47 @@ struct RiderPersonalAnalytics: View {
 
     private static let exampleRides = RiderStatisticsExample.rides()
 
-    @ViewBuilder private func overview(_ rides: [RiderPublicRide]) -> some View {
+    @ViewBuilder private func overview(_ card: RiderStatisticsCard, rides: [RiderPublicRide], pin: RiderAnalyticsPin) -> some View {
         let finished = Dictionary(recorder.history.filter { $0.status == .finished }.map { ($0.id, $0) },
                                   uniquingKeysWith: { first, _ in first })
-        AnalyticsCard(title: "На воде", icon: .system("water.waves"),
-                      help: "Время записи и высота замеренных прыжков за выбранный период.",
-                      rides: rides, axes: []) { sample in
-            let sessions = sample.compactMap { finished[$0.id] }
-            let seconds = sample.reduce(0) { $0 + $1.seconds }
-            let jumps = sample.reduce(0) { $0 + $1.jumps }
-            let typical = medianHeight(in: sample, sessions: sessions)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: tileWidth), spacing: 9)], spacing: 9) {
-                tile("Каталки", value: sample.count.formatted(), icon: "calendar")
-                tile("Время записи", value: durationText(seconds), icon: "clock")
-                tile("Прыжки с замером", value: jumps.formatted(), icon: "arrow.up.right")
-                tile("Медиана высоты", value: metric(typical, unit: "м"), icon: "chart.bar.xaxis")
+        switch card {
+        case .water:
+            AnalyticsCard(title: "Время на воде", icon: .timeOnWater,
+                          help: "Время записи и высота замеренных прыжков за выбранный период.",
+                          rides: rides, axes: [], pin: pin) { sample in
+                let sessions = sample.compactMap { finished[$0.id] }
+                let seconds = sample.reduce(0) { $0 + $1.seconds }
+                let jumps = sample.reduce(0) { $0 + $1.jumps }
+                let typical = medianHeight(in: sample, sessions: sessions)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: tileWidth), spacing: 9)], spacing: 9) {
+                    tile("Каталки", value: sample.count.formatted(), icon: "calendar")
+                    tile("Время записи", value: durationText(seconds), icon: "clock")
+                    tile("Прыжки с замером", value: jumps.formatted(), icon: "arrow.up.right")
+                    tile("Медиана высоты", value: metric(typical, unit: "м"), icon: "chart.bar.xaxis")
+                }
             }
-        }
-        AnalyticsCard(title: "Личные рекорды", icon: .system("trophy"),
-                      help: "Нажми на запись, чтобы открыть каталку, где получился этот результат.",
-                      rides: rides, axes: [.spot, .kit]) { sample in
-            let sessions = sample.compactMap { finished[$0.id] }
-            if sample.contains(where: { $0.height != nil || $0.airtime != nil || $0.distance != nil }) {
-                record("Высота", icon: "arrow.up", unit: "м", field: \.height, in: sample, sessions: sessions)
-                record("Зависание", icon: "stopwatch", unit: "с", field: \.airtime, in: sample, sessions: sessions)
-                record("Дистанция прыжка", icon: "ruler", unit: "м", field: \.distance, in: sample, sessions: sessions)
-            } else {
-                Text("Рекорды появятся после первого замеренного прыжка.")
-                    .font(.subheadline).foregroundStyle(.secondary)
+        case .records:
+            AnalyticsCard(title: "Личные рекорды", icon: .system("trophy"),
+                          help: "Нажми на запись, чтобы открыть каталку, где получился этот результат.",
+                          rides: rides, axes: [.spot, .kit], pin: pin) { sample in
+                let sessions = sample.compactMap { finished[$0.id] }
+                if sample.contains(where: { $0.height != nil || $0.airtime != nil || $0.distance != nil }) {
+                    record("Высота", icon: "arrow.up", unit: "м", field: \.height, in: sample, sessions: sessions)
+                    record("Зависание", icon: "stopwatch", unit: "с", field: \.airtime, in: sample, sessions: sessions)
+                    record("Дистанция прыжка", icon: "ruler", unit: "м", field: \.distance, in: sample, sessions: sessions)
+                } else {
+                    Text("Рекорды появятся после первого замеренного прыжка.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
             }
-        }
-        AnalyticsCard(title: "Маршрут и темп", icon: .system("point.topleft.down.to.point.bottomright.curvepath"),
-                      help: "Дистанция учитывает каталки с GPS-маршрутом. Темп рассчитан по времени записи.",
-                      rides: rides, axes: [.spot]) { sample in
-            pace(sample, sessions: sample.compactMap { finished[$0.id] })
+        case .pace:
+            AnalyticsCard(title: "Маршрут и темп", icon: .system("point.topleft.down.to.point.bottomright.curvepath"),
+                          help: "Дистанция учитывает каталки с GPS-маршрутом. Темп рассчитан по времени записи.",
+                          rides: rides, axes: [.spot], pin: pin) { sample in
+                pace(sample, sessions: sample.compactMap { finished[$0.id] })
+            }
+        default:
+            EmptyView()
         }
     }
 
@@ -331,14 +344,13 @@ struct RiderAnalytics: View {
                     ContentUnavailableView("Нет каталок", systemImage: "chart.bar",
                         description: Text("Закончи каталку, чтобы здесь появилась статистика."))
                 } else {
-                    RiderStatisticsHighlights(rides: rides)
-                    AnalyticsCard(title: "На воде", icon: .system("water.waves"),
-                                  help: "Время записи и прыжки с замером за выбранный период.",
-                                  rides: rides, axes: []) { sample in
-                        summary(sample)
+                    RiderStatisticsFeed(rides: rides, includesPersonalCards: false) { _, pin in
+                        AnalyticsCard(title: "Время на воде", icon: .timeOnWater,
+                                      help: "Время записи и прыжки с замером за выбранный период.",
+                                      rides: rides, axes: [], pin: pin) { sample in
+                            summary(sample)
+                        }
                     }
-                    RiderStatisticsTrends(rides: rides)
-                    RiderStatisticsExplorer(rides: rides)
                 }
             }.padding(12)
         }
@@ -356,63 +368,121 @@ struct RiderAnalytics: View {
     }
 }
 
-private struct RiderStatisticsHighlights: View {
+private enum RiderStatisticsCard: String, CaseIterable {
+    case windHeight, kitTime, kitSpotTime, water, records, pace, monthlyHeight, spotTime, comparison, spotWind
+
+    var personalOnly: Bool { self == .records || self == .pace }
+}
+
+private struct RiderAnalyticsPin {
+    let position: Int?
+    let toggle: () -> Void
+}
+
+private struct RiderStatisticsFeed<Overview: View>: View {
     let rides: [RiderPublicRide]
+    let includesPersonalCards: Bool
+    @ViewBuilder let overview: (RiderStatisticsCard, RiderAnalyticsPin) -> Overview
+
+    @AppStorage("rider.accountID") private var accountID = ""
+    @AppStorage("rider.analytics.pinnedCards") private var savedPins = Data()
     @State private var spotOrder = RiderKitSpotOrder.mostTime
 
-    var body: some View {
-        AnalyticsCard(title: "Высота при разном ветре", icon: .system("wind"),
-                      help: "Средняя по всем замеренным прыжкам. Диапазон показывает, как менялась средняя высота от каталки к каталке.",
-                      rides: rides, axes: [.spot, .kit]) {
-            RideWindComparison(rides: $0)
-        }
-        AnalyticsCard(title: "Накат на комплектах", icon: .system("sailboat"),
-                      help: "Сумма времени записи по каждому комплекту за выбранный период.",
-                      rides: rides, axes: [.spot, .wind]) {
-            RideBars(rides: $0, by: .kit, measure: .hours, shares: true)
-        }
-        AnalyticsCard(title: "Накат на комплектах по спотам", icon: .kiteAndSpot,
-                      help: "Порядок спотов определяется суммарным временем на всех комплектах на каждом споте.",
-                      rides: rides, axes: [.spot], spotOrder: $spotOrder) {
-            KitSpotTimeRows(rides: $0, order: spotOrder)
-        }
+    private var accountPins: [String: [String]] {
+        (try? JSONDecoder().decode([String: [String]].self, from: savedPins)) ?? [:]
     }
-}
-
-private struct RiderStatisticsTrends: View {
-    let rides: [RiderPublicRide]
 
     var body: some View {
-        AnalyticsCard(title: "Средняя высота по месяцам", icon: .system("chart.line.uptrend.xyaxis"),
-                      help: "Последние 12 месяцев с замерами в выбранном периоде.",
-                      rides: rides, axes: [.spot, .kit]) { RiderMonthlyHeight(rides: $0) }
-        AnalyticsCard(title: "Накат по спотам", icon: .system("mappin.and.ellipse"),
-                      help: "Сумма времени записи на каждом споте за выбранный период.",
-                      rides: rides, axes: [.wind]) { RideBars(rides: $0, by: .spot, measure: .hours, shares: true) }
-    }
-}
+        let available = RiderStatisticsCard.allCases.filter { includesPersonalCards || !$0.personalOnly }
+        let pinned = accountPins[accountID, default: []].compactMap(RiderStatisticsCard.init(rawValue:))
+            .filter(available.contains)
+        let ordered = pinned + available.filter { !pinned.contains($0) }
 
-private struct RiderStatisticsExplorer: View {
-    let rides: [RiderPublicRide]
-    @State private var expanded = false
-
-    var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
-            VStack(spacing: 12) {
-                AnalyticsCard(title: "Группировка и показатель", icon: .system("chart.bar.xaxis"),
-                              help: "Выбери, что сравнивать и по какому показателю. Число под полоской показывает размер выборки.",
-                              rides: rides, axes: [.spot, .kit, .kite, .board, .wind]) {
-                    RideComparisonControls(rides: $0, defaultAxis: .board, defaultMeasure: .mean)
-                }
-                AnalyticsCard(title: "Направление ветра на споте", icon: .system("location.north.line"),
-                              help: "Прыжки при каждом направлении ветра на выбранном споте.",
-                              rides: rides, axes: [.kit, .wind]) { SpotWindAnalytics(rides: $0) }
+        VStack(spacing: 0) {
+            if !pinned.isEmpty {
+                Text("Закреплённое").font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RiderTheme.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .background(RiderTheme.accent.opacity(0.10),
+                                in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
+                    .accessibilityAddTraits(.isHeader)
             }
-            .padding(.top, 10)
-        } label: {
-            Label("Своё сравнение", systemImage: "slider.horizontal.3")
-                .font(.headline).foregroundStyle(.primary)
-        }.lagoonCard()
+            ForEach(ordered, id: \.self) { item in
+                let position = pinned.firstIndex(of: item).map { $0 + 1 }
+                let isLastPinned = position == pinned.count
+                card(item, pin: RiderAnalyticsPin(position: position, toggle: { togglePin(item) }))
+                    .padding(.horizontal, position == nil ? 0 : 8)
+                    .padding(.bottom, position == nil ? 0 : 8)
+                    .background {
+                        if position != nil {
+                            UnevenRoundedRectangle(bottomLeadingRadius: isLastPinned ? 16 : 0,
+                                                   bottomTrailingRadius: isLastPinned ? 16 : 0)
+                                .fill(RiderTheme.accent.opacity(0.10))
+                        }
+                    }
+                    .padding(.bottom, (position == nil || isLastPinned) && item != ordered.last ? 12 : 0)
+            }
+        }
+        .animation(.easeInOut(duration: 0.22), value: pinned)
+    }
+
+    private func togglePin(_ item: RiderStatisticsCard) {
+        var saved = accountPins
+        var order = saved[accountID, default: []]
+        if let index = order.firstIndex(of: item.rawValue) {
+            order.remove(at: index)
+        } else {
+            order.append(item.rawValue)
+        }
+        saved[accountID] = order
+        if let data = try? JSONEncoder().encode(saved) { savedPins = data }
+    }
+
+    @ViewBuilder private func card(_ item: RiderStatisticsCard, pin: RiderAnalyticsPin) -> some View {
+        switch item {
+        case .windHeight:
+            AnalyticsCard(title: "Высота при разном ветре", icon: .rocket("wind"),
+                          help: "Средняя по всем замеренным прыжкам. Диапазон показывает, как менялась средняя высота от каталки к каталке.",
+                          rides: rides, axes: [.spot, .kit], pin: pin) { RideWindComparison(rides: $0) }
+        case .kitTime:
+            AnalyticsCard(title: "Накат на комплектах", icon: .kiteAndBoard,
+                          help: "Сумма времени записи по каждому комплекту за выбранный период.",
+                          rides: rides, axes: [.spot, .wind], pin: pin) {
+                RideBars(rides: $0, by: .kit, measure: .hours, shares: true)
+            }
+        case .kitSpotTime:
+            AnalyticsCard(title: "Накат на комплектах по спотам", icon: .kiteAndSpot,
+                          help: "Порядок спотов определяется суммарным временем на всех комплектах на каждом споте.",
+                          rides: rides, axes: [.spot], pin: pin, spotOrder: $spotOrder) {
+                KitSpotTimeRows(rides: $0, order: spotOrder)
+            }
+        case .water, .records, .pace:
+            overview(item, pin)
+        case .monthlyHeight:
+            AnalyticsCard(title: "Средняя высота по месяцам", icon: .rocket("calendar"),
+                          help: "Последние 12 месяцев с замерами в выбранном периоде.",
+                          rides: rides, axes: [.spot, .kit], pin: pin) { RiderMonthlyHeight(rides: $0) }
+        case .spotTime:
+            AnalyticsCard(title: "Накат по спотам", icon: .spotTime,
+                          help: "Сумма времени записи на каждом споте за выбранный период.",
+                          rides: rides, axes: [.wind], pin: pin) { RideBars(rides: $0, by: .spot, measure: .hours, shares: true) }
+        case .comparison:
+            AnalyticsCard(title: "Своё сравнение", icon: .system("slider.horizontal.3"),
+                          help: "Выбери, что сравнивать и по какому показателю. Число под полоской показывает размер выборки.",
+                          rides: rides, axes: [.spot, .kit, .kite, .board, .wind], pin: pin, collapsible: true) {
+                RideComparisonControls(rides: $0, defaultAxis: .board, defaultMeasure: .mean)
+            }
+        case .spotWind:
+            let observations = rides.filter { RideDimension.spot.key($0) != nil && SpotForecast.windSector($0.windDirection) != nil }
+            let defaultSpot = observations.max { $0.startedAt < $1.startedAt }.flatMap(RideDimension.spot.key)
+            AnalyticsCard(title: "Направление ветра на споте", icon: .spotWind,
+                          help: "Доля каталок с каждым направлением при выбранной силе ветра. Название показывает, откуда дул ветер, стрелка — куда. Данные взяты из записанных каталок.",
+                          rides: observations, axes: [.spot, .wind], pin: pin, showsPeriod: false, defaultSpot: defaultSpot,
+                          emptyMessage: observations.isEmpty ? "Пока нет каталок с указанными спотом и направлением ветра." : nil) {
+                RiderSpotWindFrequency(rides: $0)
+            }
+        }
     }
 }
 
@@ -464,21 +534,63 @@ private struct KitSpotTimeRows: View {
 
 private enum RiderAnalyticsIcon {
     case system(String)
-    case kiteAndSpot
+    case rocket(String)
+    case kiteAndBoard, kiteAndSpot, timeOnWater, spotTime, spotWind
 
     @ViewBuilder var image: some View {
-        switch self {
-        case let .system(name): Image(systemName: name)
-        case .kiteAndSpot:
+        if case let .system(name) = self {
+            Image(systemName: name).foregroundStyle(RiderTheme.accent).accessibilityHidden(true)
+        } else {
             HStack(spacing: 3) {
-                EquipmentGlyph(kind: .kite).rendered().frame(width: 17, height: 19)
-                Image(systemName: "plus").font(.system(size: 9, weight: .bold))
-                Image(uiImage: RiderSpotIcon.image).renderingMode(.template)
-                    .resizable().scaledToFit().frame(width: 20, height: 20)
+                switch self {
+                case let .rocket(symbol):
+                    RiderJumpRecordIcon()
+                    plus
+                    glyph(symbol)
+                case .kiteAndBoard:
+                    equipment(.kite)
+                    plus
+                    equipment(.board)
+                case .kiteAndSpot:
+                    equipment(.kite)
+                    plus
+                    spot
+                case .timeOnWater:
+                    glyph("clock")
+                    plus
+                    glyph("water.waves")
+                case .spotTime:
+                    spot
+                    plus
+                    glyph("clock")
+                case .spotWind:
+                    spot
+                    plus
+                    glyph("wind")
+                    plus
+                    glyph("arrow.up.right")
+                case .system:
+                    EmptyView()
+                }
             }
             .foregroundStyle(RiderTheme.accent)
             .accessibilityHidden(true)
         }
+    }
+
+    private var plus: some View { Image(systemName: "plus").font(.system(size: 9, weight: .bold)) }
+
+    private var spot: some View {
+        Image(uiImage: RiderSpotIcon.image).renderingMode(.template)
+            .resizable().scaledToFit().frame(width: 20, height: 20)
+    }
+
+    private func glyph(_ name: String) -> some View {
+        Image(systemName: name).font(.subheadline.weight(.semibold))
+    }
+
+    private func equipment(_ kind: EquipmentGlyph.Kind) -> some View {
+        EquipmentGlyph(kind: kind).rendered().frame(width: 17, height: 19)
     }
 }
 
@@ -488,59 +600,116 @@ private struct AnalyticsCard<Content: View>: View {
     let help: String
     let rides: [RiderPublicRide]
     let axes: [RideDimension]
+    let pin: RiderAnalyticsPin
     var spotOrder: Binding<RiderKitSpotOrder>? = nil
+    var showsPeriod = true
+    var defaultSpot: String? = nil
+    var collapsible = false
+    var emptyMessage: String? = nil
     @ViewBuilder let content: ([RiderPublicRide]) -> Content
     @State private var filter = RideFilter()
     @State private var showingFilters = false
     @State private var showingHelp = false
+    @State private var expanded = false
 
     private var changedOrder: Bool { spotOrder?.wrappedValue == .leastTime }
 
     var body: some View {
-        let sample = filter.apply(to: rides)
+        let sample = filter.withDefaultSpot(defaultSpot).apply(to: rides)
         let count = filter.count + (changedOrder ? 1 : 0)
+        let summary = filterSummary
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
                 Label { Text(title) } icon: { icon.image }
                     .font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 3)
-                Button { showingFilters = true } label: {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(width: 44, height: 44)
-                        .foregroundStyle(RiderTheme.accent)
-                        .background(RiderTheme.accent.opacity(count > 0 ? 0.22 : 0.10),
-                                    in: RoundedRectangle(cornerRadius: 10))
+                Spacer(minLength: 0)
+                filterButton(count)
+                pinButton
+            }
+            if !summary.isEmpty {
+                Text(summary).font(.caption).foregroundStyle(.secondary)
+            }
+            if collapsible {
+                DisclosureGroup("Параметры сравнения", isExpanded: $expanded) {
+                    VStack(alignment: .leading, spacing: 10) { cardContent(sample) }
+                        .padding(.top, 8)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Фильтры, " + title)
-                .accessibilityValue(count > 0 ? "Выбрано: " + count.formatted() : "Все данные")
-            }
-            if count > 0 {
-                Text(filterSummary).font(.caption).foregroundStyle(.secondary)
-            }
-            if sample.isEmpty {
-                Text("По этим фильтрам нет каталок.").font(.subheadline).foregroundStyle(.secondary)
+                .font(.subheadline)
             } else {
-                content(sample)
+                cardContent(sample)
             }
-            DisclosureGroup("Как читать", isExpanded: $showingHelp) {
-                Text(help).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 6)
-            }
-            .font(.caption)
         }
         .lagoonCard()
+        .onChange(of: pin.position != nil, initial: true) { _, pinned in
+            if collapsible && pinned { expanded = true }
+        }
         .sheet(isPresented: $showingFilters) {
-            RiderAnalyticsFilters(heading: title, rides: rides, axes: axes, spotOrder: spotOrder, filter: $filter)
+            RiderAnalyticsFilters(heading: title, rides: rides, axes: axes, spotOrder: spotOrder,
+                                 showsPeriod: showsPeriod, defaultSpot: defaultSpot, filter: $filter)
         }
     }
 
+    private func filterButton(_ count: Int) -> some View {
+        Button { showingFilters = true } label: {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.subheadline.weight(.semibold))
+                .frame(width: 44, height: 44)
+                .foregroundStyle(RiderTheme.accent)
+                .background(RiderTheme.accent.opacity(count > 0 ? 0.22 : 0.10),
+                            in: RoundedRectangle(cornerRadius: 10))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Фильтры, " + title)
+        .accessibilityValue(count > 0 ? "Выбрано: " + count.formatted() : "По умолчанию")
+    }
+
+    private var pinButton: some View {
+        let position = pin.position
+        return Button(action: pin.toggle) {
+            Image(systemName: position == nil ? "pin" : "pin.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(position == nil ? Color.secondary : .white)
+                .frame(width: 44, height: 44)
+                .background(position == nil ? RiderTheme.accent.opacity(0.08) : RiderTheme.action,
+                            in: RoundedRectangle(cornerRadius: 10))
+                .overlay(alignment: .bottomTrailing) {
+                    if let position {
+                        Text(position.formatted())
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(RiderTheme.action)
+                            .padding(.horizontal, 3).frame(minWidth: 15, minHeight: 15)
+                            .background(.white, in: Capsule())
+                            .padding(3)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel((position == nil ? "Закрепить, " : "Открепить, ") + title)
+        .accessibilityValue(position.map { "Номер " + $0.formatted() } ?? "")
+        .accessibilityAddTraits(position == nil ? [] : .isSelected)
+    }
+
+    @ViewBuilder private func cardContent(_ sample: [RiderPublicRide]) -> some View {
+        if sample.isEmpty {
+            Text(emptyMessage ?? "По этим фильтрам нет каталок.").font(.subheadline).foregroundStyle(.secondary)
+        } else {
+            content(sample)
+        }
+        DisclosureGroup("Как читать", isExpanded: $showingHelp) {
+            Text(help).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 6)
+        }
+        .font(.caption)
+    }
+
     private var filterSummary: String {
-        let period = filter.period == .all ? [] : [filter.period.rawValue]
+        let selected = filter.withDefaultSpot(defaultSpot)
+        let period = selected.period == .all ? [] : [selected.period.rawValue]
         let order = changedOrder ? [RiderKitSpotOrder.leastTime.rawValue] : []
-        return (period + axes.compactMap { filter.values[$0] } + order).joined(separator: " · ")
+        return (period + axes.compactMap { selected.values[$0] } + order).joined(separator: " · ")
     }
 }
 
@@ -550,6 +719,8 @@ private struct RiderAnalyticsFilters: View {
     let rides: [RiderPublicRide]
     let axes: [RideDimension]
     let spotOrder: Binding<RiderKitSpotOrder>?
+    let showsPeriod: Bool
+    let defaultSpot: String?
     @Binding var filter: RideFilter
     @State private var path: [Field] = []
     private static let catalogue = StarterSpots.load()
@@ -562,12 +733,15 @@ private struct RiderAnalyticsFilters: View {
         NavigationStack(path: $path) {
             List {
                 Section(heading) {
-                    NavigationLink(value: Field.period) {
-                        LabeledContent("Время", value: filter.period.rawValue)
+                    if showsPeriod {
+                        NavigationLink(value: Field.period) {
+                            LabeledContent("Время", value: filter.period.rawValue)
+                        }
                     }
                     ForEach(axes, id: \.self) { axis in
                         NavigationLink(value: Field.dimension(axis)) {
-                            LabeledContent(axis.filterTitle, value: filter.values[axis] ?? axis.allTitle)
+                            let selected = filter.withDefaultSpot(defaultSpot).values[axis]
+                            LabeledContent(axis.filterTitle, value: selected ?? axis.allTitle)
                         }
                     }
                     if let spotOrder, filter.values[.spot] == nil {
@@ -628,8 +802,9 @@ private struct RiderAnalyticsFilters: View {
     }
 
     @ViewBuilder private func axisChoices(_ axis: RideDimension) -> some View {
-        let values = Set(filter.apply(to: rides, excluding: axis).compactMap { axis.key($0) })
-            .union(filter.values[axis].map { [$0] } ?? [])
+        let selected = filter.withDefaultSpot(defaultSpot)
+        let options = axis == .spot && defaultSpot != nil ? rides : selected.apply(to: rides, excluding: axis)
+        let values = Set(options.compactMap { axis.key($0) }).union(selected.values[axis].map { [$0] } ?? [])
         if axis == .spot {
             spotChoices(values)
         } else {
@@ -647,9 +822,11 @@ private struct RiderAnalyticsFilters: View {
         let spots = Self.catalogue.filter { values.contains($0.name) }
         let remaining = values.subtracting(spots.map(\.name))
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let selected = filter.withDefaultSpot(defaultSpot).values[.spot]
         return RiderSpotSelection(spots: spots, title: "Споты",
-                                  selectedID: spots.first { $0.name == filter.values[.spot] }?.id,
-                                  resetTitle: RideDimension.spot.allTitle, reset: { set(nil, on: .spot) },
+                                  selectedID: spots.first { $0.name == selected }?.id,
+                                  resetTitle: defaultSpot == nil ? RideDimension.spot.allTitle : nil,
+                                  reset: { set(nil, on: .spot) },
                                   otherNames: remaining, chooseName: { set($0, on: .spot) }) {
             set($0.name, on: .spot)
         }
@@ -668,7 +845,7 @@ private struct RiderAnalyticsFilters: View {
     }
 
     private func set(_ value: String?, on axis: RideDimension) {
-        filter.values[axis] = value
+        filter.values[axis] = axis == .spot && value == defaultSpot ? nil : value
         back()
     }
 
@@ -677,56 +854,38 @@ private struct RiderAnalyticsFilters: View {
     }
 }
 
-private struct RideAnalyticsSpotPicker: View {
-    let catalogue: [RiderSpot]
-    let names: [String]
-    @Binding var selection: String?
-    var all: String? = nil
-    @State private var showing = false
-
-    var body: some View {
-        Button { showing = true } label: {
-            LabeledContent("Спот") {
-                Text(selection ?? all ?? "Выбрать").foregroundStyle(RiderTheme.accent)
-                    .multilineTextAlignment(.trailing)
-            }.contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .sheet(isPresented: $showing) {
-            let wanted = Set(names)
-            let spots = catalogue.filter { wanted.contains($0.name) }
-            let mapped = Set(spots.map(\.name))
-            NavigationStack {
-                RiderSpotSelection(spots: spots, selectedID: spots.first { $0.name == selection }?.id,
-                                   resetTitle: all, reset: { selection = nil; showing = false },
-                                   otherNames: names.filter { !mapped.contains($0) },
-                                   chooseName: { selection = $0; showing = false }) { spot in
-                    selection = spot.name
-                    showing = false
-                }
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { showing = false } } }
-            }.tint(RiderTheme.accent)
-        }
-    }
-}
-
-private struct SpotWindAnalytics: View {
+private struct RiderSpotWindFrequency: View {
     let rides: [RiderPublicRide]
-    @State private var selectedSpot: String?
-    private static let catalogue = StarterSpots.load()
+    private static let directions = ["Север", "Северо-восток", "Восток", "Юго-восток",
+                                     "Юг", "Юго-запад", "Запад", "Северо-запад"]
 
     var body: some View {
-        let spots = Set(rides.compactMap { ride in
-            ride.windDirection == nil ? nil : RideDimension.spot.key(ride)
-        }).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        if let first = spots.first {
-            let spot = selectedSpot.flatMap { spots.contains($0) ? $0 : nil } ?? first
-            RideAnalyticsSpotPicker(catalogue: Self.catalogue, names: spots,
-                                    selection: Binding(get: { spot }, set: { selectedSpot = $0 }))
-            RiderWindDirectionResults(rides: rides.filter { RideDimension.spot.key($0) == spot })
-        } else {
-            Text("Пока нет каталок с указанными спотом и направлением ветра.")
-                .font(.subheadline).foregroundStyle(.secondary)
+        let frequencies = RiderWindFrequency.summarize(rides)
+        let total = frequencies.reduce(0) { $0 + $1.count }
+        VStack(spacing: 9) {
+            ForEach(frequencies) { row in
+                let share = Double(row.count) / Double(total)
+                HStack(spacing: 8) {
+                    Text(SpotForecast.windArrow(Double(row.id * 45)))
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(RiderTheme.accent)
+                        .frame(width: 36, height: 36)
+                        .background(RiderTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                        .accessibilityHidden(true)
+                    Text(Self.directions[row.id]).font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(share.formatted(.percent.precision(.fractionLength(0))))
+                            .font(.subheadline.weight(.semibold))
+                        Text("\(row.count) из \(total)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .monospacedDigit()
+                }
+                .padding(6)
+                .background(RiderTheme.accent.opacity(row.count == frequencies.first?.count ? 0.08 : 0),
+                            in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityElement(children: .combine)
+            }
         }
     }
 }
