@@ -732,13 +732,30 @@ private struct RiderStoryViewers: View {
         NavigationStack {
             List {
                 ForEach(people) { viewer in
-                    HStack {
-                        Text(viewer.person.handle)
-                        Spacer()
+                    HStack(spacing: 10) {
+                        RiderAvatar(photo: viewer.person.avatar ?? Data(), size: 36)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            RiderName(viewer.person.name, premium: viewer.person.premium).lineLimit(1)
+                            if let username = viewer.person.username, !username.isEmpty {
+                                Text("@" + username).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 0)
                         if viewer.liked {
                             Image(systemName: "heart.fill").foregroundStyle(.red)
                                 .accessibilityLabel("Понравилась история")
                         }
+                        NavigationLink {
+                            RiderThreadView(peer: viewer.person)
+                        } label: {
+                            Image(systemName: "paperplane.fill")
+                                .foregroundStyle(RiderTheme.accent)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Написать: " + viewer.person.name)
                     }
                 }
                 if failed {

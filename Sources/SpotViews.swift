@@ -201,11 +201,11 @@ private struct ForecastWindPill: View {
 }
 
 private struct SpotCountryRows<Destination: View>: View {
-    let catalogue: RiderSpotCatalogue
+    let countries: [RiderSpotCatalogue.Country]
     @ViewBuilder let destination: (RiderSpotCatalogue.Country) -> Destination
 
     var body: some View {
-        ForEach(catalogue.countries) { country in
+        ForEach(countries) { country in
             NavigationLink(country.name) { destination(country) }
         }
     }
@@ -237,17 +237,24 @@ private struct SpotGroups<Row: View>: View {
                 ForEach(catalogue.personal) { row($0) }
             }
         }
-        if !catalogue.countries.isEmpty {
-            Section("Споты по странам") {
-                SpotCountryRows(catalogue: catalogue) { country in
-                    SpotStep(title: country.name) {
-                        ForEach(country.regions) { region in
-                            NavigationLink(region.id) { places(in: region) }
-                        }
+        if !catalogue.regionalCountries.isEmpty {
+            countrySection("Споты СНГ", countries: catalogue.regionalCountries)
+        }
+        if !catalogue.internationalCountries.isEmpty {
+            countrySection("Зарубежные споты", countries: catalogue.internationalCountries)
+        }
+    }
+
+    private func countrySection(_ title: String, countries: [RiderSpotCatalogue.Country]) -> some View {
+        Section(title) {
+            SpotCountryRows(countries: countries) { country in
+                SpotStep(title: country.name) {
+                    ForEach(country.regions) { region in
+                        NavigationLink(region.id) { places(in: region) }
                     }
                 }
-            }.listRowBackground(RiderTheme.surface)
-        }
+            }
+        }.listRowBackground(RiderTheme.surface)
     }
 
     private func places(in region: RiderSpotCatalogue.Region) -> some View {
@@ -734,6 +741,7 @@ private struct BestSpotsToday: View {
     private struct TravelBatch: Hashable {
         let timestamp: Date?
         let spots: [RiderSpot]
+        let revision: Int
     }
 
     private enum SearchArea: Equatable {
@@ -804,7 +812,7 @@ private struct BestSpotsToday: View {
         let origin = routeOrigin(at: now)
         let windows = day.visibleWindows(at: now, calendar: calendar)
         let visibleResults = (result?.rankings ?? []).filter { windows.contains($0.window) }
-        let batch = TravelBatch(timestamp: origin?.timestamp, spots: routeTargets(for: visibleResults))
+        let batch = TravelBatch(timestamp: origin?.timestamp, spots: routeTargets(for: visibleResults), revision: revision)
         return List {
             if let radius {
                 LabeledContent("Радиус по прямой", value: radiusLabel(radius))
@@ -870,18 +878,9 @@ private struct BestSpotsToday: View {
                 if result.total > 0 {
                     Text("Прогноз получен для \(result.checked) из \(result.total) спотов").font(.footnote)
                 }
-                Button("Обновить прогноз") {
-                    if radius != nil, let fix = recorder.usableFix { radiusOrigin = fix }
-                    revision += 1
-                    if recorder.locationAuthorized && !recorder.locating { recorder.locateSpot() }
-                }
             } else {
                 ProgressView("Сравниваем прогнозы")
             }
-            DisclosureGroup("Как выбираем") {
-                Text("С 07:00 до 20:00 по местному времени сравниваем средний ветер отдельно для каждого окна. При равенстве выше спот с более полным прогнозом. Порывы показываем по максимуму за окно.")
-            }
-            Link("Прогноз Open-Meteo", destination: URL(string: "https://open-meteo.com/")!)
         }
         .scrollContentBackground(.hidden)
         .background(RiderTheme.canvas.ignoresSafeArea())
@@ -889,7 +888,13 @@ private struct BestSpotsToday: View {
         .navigationTitle(day.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    refreshForecast()
+                } label: {
+                    Image(systemName: "arrow.clockwise").frame(minWidth: 36, minHeight: 44)
+                }
+                .accessibilityLabel("Обновить прогнозы и маршруты")
                 Button {
                     radiusDraft = radius?.kilometers.formatted(.number.grouping(.never)) ?? ""
                     editingRadius = true
@@ -937,6 +942,14 @@ private struct BestSpotsToday: View {
             }
         }
         .task(id: search) { await compare(search, relativeTo: now) }
+    }
+
+    private func refreshForecast() {
+        if radius != nil, let fix = recorder.usableFix { radiusOrigin = fix }
+        travelTimes.removeAll()
+        lastTravelOrigin = nil
+        revision += 1
+        if (recorder.locationAuthorized || radius != nil) && !recorder.locating { recorder.locateSpot() }
     }
 
     private func radiusLabel(_ radius: SpotForecast.SearchRadius) -> String {
@@ -1173,7 +1186,7 @@ private struct BestSpotsToday: View {
                 return radius.contains(distanceMeters: origin.distance(from: location))
             }
         }
-        let forecasts = await SpotForecast.fetchAvailable(for: candidates)
+        let forecasts = await SpotForecast.fetchAvailable(for: candidates, refresh: search.revision > 0)
         guard !Task.isCancelled else { return }
         completed = SearchResult(search: search,
                                  rankings: SpotForecast.rankings(for: search.day, relativeTo: now, forecasts: forecasts),
@@ -1183,13 +1196,13 @@ private struct BestSpotsToday: View {
 }
 
 private extension SpotForecast {
-    static func fetchAvailable(for spots: [RiderSpot]) async -> [(RiderSpot, SpotForecast)] {
+    static func fetchAvailable(for spots: [RiderSpot], refresh: Bool = false) async -> [(RiderSpot, SpotForecast)] {
         var forecasts: [(RiderSpot, SpotForecast)] = []
         for offset in stride(from: 0, to: spots.count, by: 4) {
             if Task.isCancelled { break }
             let batch = spots[offset..<min(offset + 4, spots.count)]
             await withTaskGroup(of: (RiderSpot, SpotForecast?).self) { group in
-                for spot in batch { group.addTask { (spot, try? await fetch(for: spot)) } }
+                for spot in batch { group.addTask { (spot, try? await fetch(for: spot, refresh: refresh)) } }
                 for await (spot, forecast) in group {
                     if let forecast { forecasts.append((spot, forecast)) }
                 }
@@ -1198,9 +1211,10 @@ private extension SpotForecast {
         return forecasts
     }
 
-    static func fetch(for spot: RiderSpot) async throws -> SpotForecast {
+    static func fetch(for spot: RiderSpot, refresh: Bool = false) async throws -> SpotForecast {
         guard let url = requestURL(for: spot) else { throw URLError(.badURL) }
-        let (data, response) = try await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 12))
+        let policy: URLRequest.CachePolicy = refresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+        let (data, response) = try await URLSession.shared.data(for: URLRequest(url: url, cachePolicy: policy, timeoutInterval: 12))
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return try JSONDecoder().decode(Self.self, from: data)
     }
@@ -1231,8 +1245,14 @@ private struct RiderForecastAreaSheet: View {
                 if matchingCountries.isEmpty {
                     Text("Страны и регионы не найдены").foregroundStyle(.secondary)
                 }
-                ForEach(matchingCountries) { country in
-                    NavigationLink(country.name) { regions(in: country) }
+                let codes = Set(matchingCountries.map(\.id))
+                let regional = catalogue.regionalCountries.filter { codes.contains($0.id) }
+                let others = catalogue.internationalCountries.filter { codes.contains($0.id) }
+                if !regional.isEmpty {
+                    Section("Споты СНГ") { SpotCountryRows(countries: regional) { regions(in: $0) } }
+                }
+                if !others.isEmpty {
+                    Section("Зарубежные споты") { SpotCountryRows(countries: others) { regions(in: $0) } }
                 }
             }
             .navigationTitle("Страна")
@@ -1313,11 +1333,7 @@ private struct SpotWeather: View {
             } else {
                 ProgressView("Загружаем прогноз")
             }
-            HStack {
-                if let source = URL(string: "https://open-meteo.com/") { Link("Open-Meteo", destination: source).font(.caption) }
-                Spacer()
-                if let link = spot.windyLink { Link("Windy.app", destination: link).font(.caption) }
-            }
+            if let link = spot.windyLink { Link("Windy.app", destination: link).font(.caption) }
         }.lagoonCard()
         .task(id: "\(spot.latitude),\(spot.longitude),\(retry)") { await load() }
     }

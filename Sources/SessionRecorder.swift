@@ -37,6 +37,7 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     private let store: SessionStore
     private let localOnly: Bool
+    private var connectionAvailable: Bool?
     private let motion = CMMotionManager()
     private let altimeter = CMAltimeter()
     private let speech = AVSpeechSynthesizer()
@@ -54,8 +55,7 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     private var ridingDetector = RidingJumpDetector()
     private var verticalSamples: [VerticalTrajectory.Sample] = []
     private var lastMarkerAt: ContinuousClock.Instant?
-    private var calibrationStartedAt: ContinuousClock.Instant?
-    private var calibrationSamples: [MotionSample] = []
+    private var calibrationWindow = MotionCalibration.Window()
     private var recentAltitude: [AltitudeSample] = []
     private var recentFixes: [RoutePoint] = []
     private var approachDetector = ApproachJumpDetector()
@@ -67,7 +67,6 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     private let calibrationKey = "rider.calibrationByPlacement"
     @Published private(set) var motionCheckPercent = 0
     @Published private(set) var pressureCheckSamples = 0
-    private var checkTask: Task<Void, Never>?
     private var checkID: UUID?
     private var checkOrigin: TimeInterval?
 
@@ -234,32 +233,45 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         let id = UUID()
         checkID = id
         checkOrigin = nil
-        calibrationSamples.removeAll()
+        calibrationWindow = MotionCalibration.Window(minimumDuration: 5, requiresFlatPhone: true)
         checkedCalibration = nil
         motionCheckPercent = 0
         pressureCheckSamples = 0
         sensorCheckMessage = nil
         checkedSensors = sensorInventory
+        guard motionAvailable else {
+            checkedSensors?.motionResponded = false
+            sensorCheckMessage = "Датчики движения недоступны. Можно начать каталку с доступными датчиками."
+            stopSensorCheck()
+            return
+        }
         sensorCheckRunning = true
-        if motionAvailable {
-            motion.deviceMotionUpdateInterval = 1 / Double(SessionLog.targetMotionHz)
-            motion.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: .main) { [weak self] motion, error in
-                guard let self, self.checkID == id else { return }
-                if error != nil {
-                    self.checkedSensors?.motionResponded = false
-                    return
-                }
-                guard let motion else { return }
-                let origin = self.checkOrigin ?? motion.timestamp
-                self.checkOrigin = origin
-                guard let sample = Self.motionSample(motion, elapsed: motion.timestamp - origin) else { return }
-                if self.checkedSensors?.motionResponded != true { self.checkedSensors?.motionResponded = true }
-                self.calibrationSamples.append(sample)
-                let progress = min(99, Int(sample.elapsedSinceFirstSampleSeconds * 20))
+        motion.deviceMotionUpdateInterval = 1 / Double(SessionLog.targetMotionHz)
+        motion.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: .main) { [weak self] motion, error in
+            guard let self, self.checkID == id, self.checkedCalibration == nil else { return }
+            if error != nil {
+                self.checkedSensors?.motionResponded = false
+                self.sensorCheckMessage = "Датчики движения не ответили. Можно повторить калибровку."
+                self.stopSensorCheck()
+                return
+            }
+            guard let motion else { return }
+            let origin = self.checkOrigin ?? motion.timestamp
+            self.checkOrigin = origin
+            guard let sample = Self.motionSample(motion, elapsed: motion.timestamp - origin) else { return }
+            if self.checkedSensors?.motionResponded != true { self.checkedSensors?.motionResponded = true }
+            switch self.calibrationWindow.append(sample) {
+            case let .waiting(progress, issue):
                 if progress != self.motionCheckPercent { self.motionCheckPercent = progress }
-                if sample.elapsedSinceFirstSampleSeconds >= 5.0 {
-                    self.finishSensorCheck(id)
-                }
+                let hint = issue?.message
+                if self.sensorCheckMessage != hint { self.sensorCheckMessage = hint }
+            case let .ready(calibration):
+                self.checkedCalibration = MotionCalibration(completedAtSeconds: 0, frequencyHz: calibration.frequencyHz,
+                                                            verticalOffset: calibration.verticalOffset, verticalNoise: calibration.verticalNoise)
+                self.motionCheckPercent = 100
+                self.sensorCheckMessage = nil
+                self.motion.stopDeviceMotionUpdates()
+                self.finishSensorCheckIfReady()
             }
         }
         if pressureAvailable {
@@ -268,56 +280,32 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
                 if let data, error == nil, data.pressure.doubleValue.isFinite, data.pressure.doubleValue > 0 {
                     self.pressureCheckSamples += 1
                     self.checkedSensors?.pressureResponded = true
-                    if self.pressureCheckSamples >= 3 { self.altimeter.stopRelativeAltitudeUpdates() }
+                    if self.pressureCheckSamples >= 3 {
+                        self.altimeter.stopRelativeAltitudeUpdates()
+                        self.finishSensorCheckIfReady()
+                    }
                 } else if error != nil {
                     self.checkedSensors?.pressureResponded = false
                     self.altimeter.stopRelativeAltitudeUpdates()
+                    self.finishSensorCheckIfReady()
                 }
             }
-        }
-        checkTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(8)) } catch { return }
-            self?.finishSensorCheck(id)
         }
     }
 
-    private func finishSensorCheck(_ id: UUID) {
-        guard checkID == id else { return }
-        if checkedSensors?.motionResponded == nil { checkedSensors?.motionResponded = false }
-        if checkedSensors?.pressureResponded == nil { checkedSensors?.pressureResponded = false }
-        if checkedSensors?.motionResponded == true {
-            do {
-                guard let first = calibrationSamples.first, let last = calibrationSamples.last,
-                      last.elapsedSinceFirstSampleSeconds - first.elapsedSinceFirstSampleSeconds >= 5,
-                      calibrationSamples.allSatisfy({ abs($0.gravityG.z) >= 0.985 }) else {
-                    sensorCheckMessage = "Положите iPhone горизонтально на 5 секунд и повторите проверку."
-                    stopSensorCheck()
-                    return
-                }
-                let calibration = try MotionCalibration.measure(calibrationSamples)
-                checkedCalibration = MotionCalibration(completedAtSeconds: 0, frequencyHz: calibration.frequencyHz,
-                                                       verticalOffset: calibration.verticalOffset, verticalNoise: calibration.verticalNoise)
-                motionCheckPercent = 100
-                if let checkedCalibration { saveCalibration(checkedCalibration, placement: effectivePlacement) }
-            } catch let failure as MotionCalibration.Failure {
-                sensorCheckMessage = failure.message
-            } catch {
-                sensorCheckMessage = "Поправку движения не удалось измерить."
-            }
-        } else {
-            sensorCheckMessage = "Датчики движения не ответили. Можно начать каталку с доступными датчиками."
-        }
+    private func finishSensorCheckIfReady() {
+        guard let checkedCalibration, !pressureAvailable || pressureCheckSamples >= 3
+                || checkedSensors?.pressureResponded == false else { return }
+        saveCalibration(checkedCalibration, placement: effectivePlacement)
         stopSensorCheck()
     }
 
     private func stopSensorCheck() {
         guard checkID != nil else { return }
         checkID = nil
-        checkTask?.cancel()
-        checkTask = nil
         motion.stopDeviceMotionUpdates()
         altimeter.stopRelativeAltitudeUpdates()
-        calibrationSamples.removeAll()
+        calibrationWindow = MotionCalibration.Window()
         sensorCheckRunning = false
     }
 
@@ -368,6 +356,7 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             sensors: sensors
         )
         session.mission = sessionSetup.sport.isRiding ? mission : nil
+        if localOnly || connectionAvailable == false { session.offlineSharePending = true }
         session.automaticConditions = automaticConditions
         if !automaticConditions, let range = manualWind {
             session.wind = SessionWind(knots: range.midpoint / SessionWind.metersPerSecondPerKnot,
@@ -448,6 +437,24 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         finish(.finished)
     }
 
+    func connectionChanged(_ available: Bool?) {
+        connectionAvailable = available
+        if available == false, var session = summary {
+            session.offlineSharePending = true
+            summary = session
+        }
+    }
+
+    func dismissOfflineShare(for id: UUID) {
+        guard history.contains(where: { $0.id == id && $0.offlineSharePending == true }) else { return }
+        do {
+            try store.dismissOfflineShare(for: id)
+            reloadHistory()
+        } catch {
+            errorMessage = "Не удалось сохранить выбор для офлайн-каталки."
+        }
+    }
+
     func importOfflineRides(from source: SessionStore) -> Bool {
         defer { reloadHistory() }
         do {
@@ -467,13 +474,13 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     func calibrateMotion() {
         guard let summary, summary.motionCalibration == nil, motionIsRecent, !isCalibrating else { return }
         resetCalibration()
-        calibrationStartedAt = clock.now
         isCalibrating = true
     }
 
+    func cancelMotionCalibration() { resetCalibration() }
+
     private func resetCalibration(message: String? = nil) {
-        calibrationStartedAt = nil
-        calibrationSamples.removeAll()
+        calibrationWindow = MotionCalibration.Window()
         isCalibrating = false
         calibrationMessage = message
     }
@@ -551,13 +558,16 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         catch { errorMessage = "Маршрут открыт, но GPS-итоги не сохранены. \(error.localizedDescription)" }
     }
 
-    func delete(_ id: UUID) {
-        guard summary?.id != id, analyzingSessionID != id else { return }
+    @discardableResult
+    func delete(_ id: UUID) -> Bool {
+        guard summary?.id != id, analyzingSessionID != id else { return false }
         do {
             try store.delete(id)
             history.removeAll { $0.id == id }
+            return true
         } catch {
             errorMessage = "Не удалось удалить сессию. \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -676,23 +686,16 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     private func updateCalibration(_ sample: MotionSample, session: inout SessionSummary, log: SessionLog) throws {
         guard isCalibrating else { return }
-        calibrationSamples.append(sample)
-        guard let first = calibrationSamples.first else { return }
-        if sample.elapsedSinceFirstSampleSeconds - first.elapsedSinceFirstSampleSeconds < MotionCalibration.durationSeconds {
-            if calibrationSamples.count >= 1_000 { resetCalibration(message: MotionCalibration.Failure.timing.message) }
-            return
+        switch calibrationWindow.append(sample) {
+        case let .waiting(_, issue):
+            let hint = issue?.message
+            if calibrationMessage != hint { calibrationMessage = hint }
+        case let .ready(result):
+            try log.append("motionCalibration", result)
+            session.motionCalibration = result
+            if let placement = session.setup?.placement { saveCalibration(result, placement: placement) }
+            resetCalibration()
         }
-        let result: MotionCalibration
-        do {
-            result = try MotionCalibration.measure(calibrationSamples)
-        } catch let failure as MotionCalibration.Failure {
-            resetCalibration(message: failure.message)
-            return
-        }
-        try log.append("motionCalibration", result)
-        session.motionCalibration = result
-        if let placement = session.setup?.placement { saveCalibration(result, placement: placement) }
-        resetCalibration()
     }
 
     private func saveCalibration(_ result: MotionCalibration, placement: PhonePlacement) {
@@ -844,9 +847,6 @@ final class SessionRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     private func checkpointIfDue(force: Bool = false) {
         guard var session = summary, let log, let lastCheckpoint else { return }
         let now = clock.now
-        if let calibrationStartedAt, calibrationStartedAt.duration(to: now) > .seconds(6) {
-            resetCalibration(message: MotionCalibration.Failure.timing.message)
-        }
         guard force || lastCheckpoint.duration(to: now) >= .seconds(1) else { return }
         updateCheckpoint(&session, at: now)
         do {

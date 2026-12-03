@@ -73,6 +73,7 @@ struct SessionSummary: Codable, Identifiable {
     var status: Status = .recording
     var durationSeconds = 0.0
     var checkpointLogBytes: UInt64?
+    var offlineSharePending: Bool?
     var motion = MotionMetrics()
     var locationCount = 0
     var distanceMeters: Double?
@@ -288,14 +289,73 @@ struct MotionCalibration: Codable {
     let verticalNoise: Double
 
     enum Failure: Error {
-        case timing, movement
+        case timing, movement, orientation
 
         var message: String {
             switch self {
-            case .timing: return "Замеры шли с пропусками или слишком редко. Повторите калибровку."
-            case .movement: return "Телефон двигался. Закрепите его и замрите на 3 секунды."
+            case .timing: return "Ждём стабильные показания датчиков."
+            case .movement: return "Не двигайте iPhone до окончания калибровки."
+            case .orientation: return "Положите iPhone на ровную горизонтальную поверхность."
             }
         }
+    }
+
+    struct Window {
+        enum Status {
+            case waiting(Int, Failure?)
+            case ready(MotionCalibration)
+        }
+
+        let minimumDuration: Double
+        let requiresFlatPhone: Bool
+        private var samples: [MotionSample] = []
+        private var issue: Failure?
+
+        init(minimumDuration: Double = MotionCalibration.durationSeconds, requiresFlatPhone: Bool = false) {
+            self.minimumDuration = minimumDuration
+            self.requiresFlatPhone = requiresFlatPhone
+        }
+
+        mutating func append(_ sample: MotionSample) -> Status {
+            if requiresFlatPhone && abs(sample.gravityG.z) < 0.985 {
+                return reset(.orientation)
+            }
+            guard MotionCalibration.isStill(sample) else { return reset(.movement) }
+            if let last = samples.last,
+               !MotionCalibration.validGap(sample.elapsedSinceFirstSampleSeconds - last.elapsedSinceFirstSampleSeconds) {
+                _ = reset(.timing)
+            }
+            samples.append(sample)
+            let span = sample.elapsedSinceFirstSampleSeconds - (samples.first?.elapsedSinceFirstSampleSeconds ?? 0)
+            guard span >= minimumDuration else {
+                if samples.count >= 1_200 { return reset(.timing) }
+                return .waiting(min(99, Int(max(0, span) / minimumDuration * 100)), issue)
+            }
+            do {
+                return .ready(try MotionCalibration.measure(samples))
+            } catch let failure as Failure {
+                return reset(failure)
+            } catch {
+                return reset(.timing)
+            }
+        }
+
+        private mutating func reset(_ failure: Failure) -> Status {
+            issue = failure
+            samples.removeAll(keepingCapacity: true)
+            return .waiting(0, failure)
+        }
+    }
+
+    private static func validGap(_ gap: Double) -> Bool { gap.isFinite && gap > 0 && gap <= 0.05 }
+
+    private static func isStill(_ sample: MotionSample) -> Bool {
+        let a = sample.accelerationG
+        let r = sample.rotationRadiansPerSecond
+        return a.x*a.x + a.y*a.y + a.z*a.z <= 0.10 * 0.10
+            && r.x*r.x + r.y*r.y + r.z*r.z <= 0.30 * 0.30
+            && sample.verticalAccelerationMetersPerSecondSquared.isFinite
+            && sample.elapsedSinceFirstSampleSeconds.isFinite
     }
 
     static func measure(_ samples: [MotionSample]) throws -> Self {
@@ -309,14 +369,10 @@ struct MotionCalibration: Codable {
         for (index, sample) in samples.enumerated() {
             let time = sample.elapsedSinceFirstSampleSeconds
             let gap = time - previous
-            guard gap.isFinite, (index == 0 || gap > 0), gap <= 0.05 else { throw Failure.timing }
+            guard index == 0 || validGap(gap) else { throw Failure.timing }
             previous = time
-            let a = sample.accelerationG
-            let r = sample.rotationRadiansPerSecond
-            let acceleration = (a.x*a.x + a.y*a.y + a.z*a.z).squareRoot()
-            let rotation = (r.x*r.x + r.y*r.y + r.z*r.z).squareRoot()
             let vertical = sample.verticalAccelerationMetersPerSecondSquared
-            guard acceleration <= 0.10, rotation <= 0.30, vertical.isFinite else { throw Failure.movement }
+            guard isStill(sample) else { throw Failure.movement }
             sum += vertical
             squares += vertical * vertical
         }
@@ -420,7 +476,12 @@ final class SessionStore {
         var failure: Error?
         for session in sessions {
             // moveItem keeps the source if a destination already exists with this ID.
-            do { try files.moveItem(at: source.directory(for: session.id), to: directory(for: session.id)) }
+            do {
+                if session.status == .finished && session.offlineSharePending == nil {
+                    try source.updateSummary(session.id) { $0.offlineSharePending = true }
+                }
+                try files.moveItem(at: source.directory(for: session.id), to: directory(for: session.id))
+            }
             catch { if failure == nil { failure = error } }
         }
         if let failure { throw failure }
@@ -428,6 +489,10 @@ final class SessionStore {
 
     func saveAnalysis(_ analysis: JumpAnalysis, for id: UUID) throws {
         try updateSummary(id) { $0.jumpAnalysis = analysis }
+    }
+
+    func dismissOfflineShare(for id: UUID) throws {
+        try updateSummary(id) { $0.offlineSharePending = false }
     }
 
     func saveSetup(_ setup: SessionSetup, for id: UUID) throws {

@@ -274,24 +274,32 @@ struct RiderAccountAccessSettings: View {
     @ObservedObject var recorder: SessionRecorder
     @State private var notice: String?
     @State private var account: RiderAccountAvailability?
+    @State private var showEmailForm = false
 
     var body: some View {
         Form {
-            Section("Привязанные способы") {
-                if account?.linked.contains("telegram") == true {
-                    Label("Telegram привязан", systemImage: "checkmark.circle")
-                } else if account?.methods["telegram"] == true {
+            Section {
+                methodHeader(.telegram)
+                if account?.methods["telegram"] == true && !linked(.telegram) {
                     RiderTelegramLogin(intent: "link", onDone: refresh)
                 }
-                if account?.linked.contains("email") == true {
-                    Label("Почта привязана", systemImage: "checkmark.circle")
-                } else if account?.methods["email"] == true {
-                    RiderEmailCodeView(intent: "link", onDone: refresh)
+            }
+            Section {
+                methodHeader(.email)
+                if account?.methods["email"] == true && !linked(.email) {
+                    if showEmailForm {
+                        RiderEmailCodeView(intent: "link", onDone: refresh)
+                    } else {
+                        Button("Привязать почту") { showEmailForm = true }
+                    }
                 }
             }
             Section {
                 RiderAccountExitButton(recorder: recorder, action: .signOut)
-                if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
+                if let notice {
+                    Text(notice).font(.footnote).foregroundStyle(.secondary)
+                    Button("Повторить") { Task { await load() } }
+                }
             }
         }
         .task { await load() }
@@ -299,11 +307,39 @@ struct RiderAccountAccessSettings: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
+    private func linked(_ method: RiderLoginMethod) -> Bool {
+        account?.linked.contains(method.rawValue) == true
+    }
+
+    private func methodHeader(_ method: RiderLoginMethod) -> some View {
+        let active = linked(method)
+        let connected = method == .telegram ? "Привязан" : "Привязана"
+        let disconnected = method == .telegram ? "Не привязан" : "Не привязана"
+        return HStack(spacing: 12) {
+            RiderLoginIcon(method: method, size: 44).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(method.title).font(.headline)
+                if let account {
+                    Text(active ? connected : disconnected).font(.subheadline).foregroundStyle(.secondary)
+                    if account.methods[method.rawValue] != true {
+                        Text("Вход временно недоступен").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if notice == nil {
+                    ProgressView().controlSize(.small).accessibilityLabel("Проверяем привязку")
+                }
+            }
+            Spacer()
+            if active { Image(systemName: "checkmark.circle.fill").foregroundStyle(RiderTheme.accent).accessibilityHidden(true) }
+        }
+        .padding(.vertical, 4)
+    }
+
     private func refresh(_: RiderCommunity.Registration) {
         Task { await load() }
     }
 
     @MainActor private func load() async {
+        notice = nil
         do { account = try await RiderCommunity.decode("account") }
         catch { if !Task.isCancelled { notice = "Не удалось загрузить способы входа." } }
     }
@@ -383,16 +419,26 @@ struct RiderAccountExitButton: View {
     }
 }
 
+private enum RiderLoginMethod: String {
+    case telegram, email
+
+    var title: String { self == .telegram ? "Telegram" : "Почта" }
+    var symbol: String { self == .telegram ? "paperplane.fill" : "envelope.fill" }
+    var color: Color {
+        self == .telegram ? Color(red: 0.11, green: 0.54, blue: 0.79) : RiderTheme.accent
+    }
+}
+
 private struct RiderLoginIcon: View {
-    let symbol: String
-    let color: Color
+    let method: RiderLoginMethod
+    var size: CGFloat = 60
 
     var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 25, weight: .semibold))
+        Image(systemName: method.symbol)
+            .font(.system(size: size * 0.42, weight: .semibold))
             .foregroundStyle(.white)
-            .frame(width: 60, height: 60)
-            .background(color, in: Circle())
+            .frame(width: size, height: size)
+            .background(method.color, in: Circle())
     }
 }
 
@@ -412,12 +458,16 @@ private struct RiderTelegramLogin: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            Button { Task { await start() } } label: {
-                RiderLoginIcon(symbol: "paperplane.fill", color: Color(red: 0.11, green: 0.54, blue: 0.79))
+            if intent == "link" {
+                Button("Привязать Telegram") { Task { await start() } }
+                    .buttonStyle(.bordered)
+                    .disabled(starting)
+            } else {
+                Button { Task { await start() } } label: { RiderLoginIcon(method: .telegram) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Войти через Telegram")
+                    .disabled(starting)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(intent == "link" ? "Привязать Telegram" : "Войти через Telegram")
-            .disabled(starting)
             if starting || pending != nil {
                 ProgressView().controlSize(.small)
             }
@@ -611,7 +661,7 @@ struct RiderSignInView: View {
                     HStack(alignment: .top, spacing: 18) {
                         RiderTelegramLogin(intent: "login", onDone: onDone)
                         Button { showEmail.toggle() } label: {
-                            RiderLoginIcon(symbol: "envelope.fill", color: RiderTheme.accent)
+                            RiderLoginIcon(method: .email)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Войти через почту")

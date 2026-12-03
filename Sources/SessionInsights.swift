@@ -382,6 +382,12 @@ struct RiderSessionHighlight {
     }
 }
 
+extension SessionSummary {
+    var canOfferOfflineShare: Bool {
+        status == .finished && offlineSharePending == true && RiderTotals.isRide(self)
+    }
+}
+
 struct RiderSeasonProgress {
     static let minimumScoringHeight = 2.0
 
@@ -485,7 +491,7 @@ struct RiderSeasonProgress {
 }
 
 enum RiderTopPeriod: String, CaseIterable, Identifiable {
-    case all, today, yesterday, week, month
+    case all, today, yesterday, week, month, custom
 
     var id: Self { self }
     var title: String {
@@ -495,10 +501,11 @@ enum RiderTopPeriod: String, CaseIterable, Identifiable {
         case .yesterday: return "Вчера"
         case .week: return "Эта неделя"
         case .month: return "Этот месяц"
+        case .custom: return "Выбрать день"
         }
     }
 
-    func interval(at now: Date, timeZone: TimeZone = .current) -> DateInterval? {
+    func interval(at now: Date, timeZone: TimeZone = .current, customDay: Date? = nil) -> DateInterval? {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         calendar.firstWeekday = 2
@@ -511,6 +518,7 @@ enum RiderTopPeriod: String, CaseIterable, Identifiable {
             return calendar.dateInterval(of: .day, for: earlier)
         case .week: return calendar.dateInterval(of: .weekOfYear, for: now)
         case .month: return calendar.dateInterval(of: .month, for: now)
+        case .custom: return customDay.flatMap { calendar.dateInterval(of: .day, for: $0) }
         }
     }
 }
@@ -953,6 +961,7 @@ enum SpotRoadTravel {
 }
 
 struct RiderSpotCatalogue {
+    private static let regionalOrder = ["RU", "BY", "UA", "KZ", "AM", "AZ", "KG", "MD", "TJ", "TM", "UZ"]
     struct Region: Identifiable {
         let id: String
         let spots: [RiderSpot]
@@ -966,6 +975,14 @@ struct RiderSpotCatalogue {
 
     let personal: [RiderSpot]
     let countries: [Country]
+
+    var regionalCountries: [Country] {
+        Self.regionalOrder.compactMap { code in countries.first { $0.id == code } }
+    }
+
+    var internationalCountries: [Country] {
+        countries.filter { !Self.regionalOrder.contains($0.id) }
+    }
 
     init(_ spots: [RiderSpot]) {
         let sorted = spots.sorted {
@@ -1380,7 +1397,54 @@ struct SpotForecast: Decodable {
     }
 }
 
+enum EquipmentSearch {
+    struct Model<Value>: Identifiable {
+        let brand: String
+        let aliases: String
+        let name: String
+        let value: Value
+
+        var title: String { brand + " " + name }
+        var id: String { title }
+    }
+
+    static func models<Value>(matching raw: String, in candidates: [Model<Value>]) -> [Model<Value>] {
+        let queryWords = words(raw)
+        let query = queryWords.joined()
+        guard !query.isEmpty else { return [] }
+        return candidates.compactMap { model -> (Int, Model<Value>)? in
+            let name = words(model.name).joined()
+            let title = words(model.title).joined()
+            if name == query || title == query { return (0, model) }
+            if name.hasPrefix(query) { return (1, model) }
+            if title.hasPrefix(query) || name.contains(query) { return (2, model) }
+            if title.contains(query) || words(model.aliases).joined().contains(query) { return (3, model) }
+            let terms = words(model.title + " " + model.aliases)
+            if queryWords.allSatisfy({ word in terms.contains { $0.hasPrefix(word) } }) { return (4, model) }
+            return nil
+        }.sorted { left, right in
+            if left.0 != right.0 { return left.0 < right.0 }
+            return left.1.title.localizedStandardCompare(right.1.title) == .orderedAscending
+        }.map { $0.1 }
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+    }
+}
+
 enum KiteCatalog {
+    private static let modelIndex = brands.flatMap { brand in
+        brand.models.map { model in
+            EquipmentSearch.Model(brand: brand.name, aliases: brand.alias, name: model, value: model)
+        }
+    }
+
+    static func models(matching query: String) -> [EquipmentSearch.Model<String>] {
+        EquipmentSearch.models(matching: query, in: modelIndex)
+    }
+
     struct Brand: Identifiable {
         let name: String
         let models: [String]
@@ -1438,6 +1502,16 @@ enum BoardCatalog {
             self.name = name
             self.sizes = sizes.map { $0.replacingOccurrences(of: ".", with: ",") + " " + unit }
         }
+    }
+
+    private static let modelIndex = brands.flatMap { brand in
+        brand.models.map { model in
+            EquipmentSearch.Model(brand: brand.name, aliases: brand.alias, name: model.name, value: model)
+        }
+    }
+
+    static func models(matching query: String) -> [EquipmentSearch.Model<Model>] {
+        EquipmentSearch.models(matching: query, in: modelIndex)
     }
 
     struct Brand: Identifiable {

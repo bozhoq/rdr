@@ -121,7 +121,8 @@ struct SessionApp: App {
         WindowGroup {
             Group {
                 if recordingOffline, let offlineRecorder {
-                    RiderOfflineRide(recorder: offlineRecorder, canSignIn: connectionAvailable != false, signIn: leaveOffline)
+                    RiderOfflineRide(recorder: offlineRecorder, canSignIn: connectionAvailable != false,
+                                     connectionAvailable: connectionAvailable == true, signIn: leaveOffline)
                 } else if needsSignIn {
                     RiderSignInView(onDone: activate)
                         .tint(RiderTheme.accent)
@@ -129,6 +130,8 @@ struct SessionApp: App {
                     ProgressView()
                 } else {
                     Tabs(recorder: recorder, startupProfileSetup: startupProfileSetup, invitedRider: $invitedRider,
+                         connectionAvailable: connectionAvailable == true,
+                         canOfferOfflineShare: !offeringOfflineImport && !offlineImportError && !sos.showingOutgoing,
                          importOffline: hasOfflineHistory ? { offeringOfflineImport = true } : nil).id(accountID)
                 }
             }
@@ -229,6 +232,7 @@ struct SessionApp: App {
         }
         for await online in updates {
             connectionAvailable = online
+            recorder.connectionChanged(online)
             if !online { enterLocalRecording() }
         }
     }
@@ -273,7 +277,10 @@ struct SessionApp: App {
                 startupProfileSetup = false
             }
             let new = RiderLocalAccount.directory("Sessions")
-            if old != new { recorder = SessionRecorder(root: new) }
+            if old != new {
+                recorder = SessionRecorder(root: new)
+                recorder.connectionChanged(connectionAvailable)
+            }
         }
         if needsSignIn || !registrationComplete { RiderLocalAccount.restoreProfile(status) }
         registrationComplete = true
@@ -336,6 +343,8 @@ private struct Tabs: View {
     @State private var selectedTab: Tab
     let startupProfileSetup: Bool
     let importOffline: (() -> Void)?
+    let connectionAvailable: Bool
+    let canOfferOfflineShare: Bool
     @Binding var invitedRider: String?
     @AppStorage("rider.profilePhoto") private var profilePhoto = Data()
     @State private var tabAvatar: UIImage?
@@ -345,10 +354,13 @@ private struct Tabs: View {
     @State private var editProfileRequested = false
     @StateObject private var social = RiderSocialStore()
 
-    init(recorder: SessionRecorder, startupProfileSetup: Bool, invitedRider: Binding<String?>, importOffline: (() -> Void)?) {
+    init(recorder: SessionRecorder, startupProfileSetup: Bool, invitedRider: Binding<String?>,
+         connectionAvailable: Bool, canOfferOfflineShare: Bool, importOffline: (() -> Void)?) {
         self.recorder = recorder
         self.startupProfileSetup = startupProfileSetup
         self.importOffline = importOffline
+        self.connectionAvailable = connectionAvailable
+        self.canOfferOfflineShare = canOfferOfflineShare
         _invitedRider = invitedRider
         _selectedTab = State(initialValue: startupProfileSetup ? .rider : .record)
     }
@@ -472,9 +484,10 @@ private struct Tabs: View {
                         switch destination {
                         case .statistics: PersonalStatsView(recorder: recorder)
                         case let .invited(id): RiderPublicProfileView(id: id)
-                        case let .session(id):
+                        case let .session(id), let .shareSession(id):
                             if let session = recorder.history.first(where: { $0.id == id }) {
-                                SessionDetail(recorder: recorder, originalSession: session)
+                                SessionDetail(recorder: recorder, originalSession: session,
+                                              composeOnOpen: destination == .shareSession(id))
                             }
                         }
                     }
@@ -510,7 +523,7 @@ private struct Tabs: View {
                         editAfterAccountMenu = true
                         showingAccountMenu = false
                     } label: {
-                        Label("Редактировать профиль", systemImage: "person.crop.circle.badge.pencil")
+                        Label("Редактировать профиль", systemImage: "pencil")
                     }
                     if RiderCommunity.endpoint != nil {
                         RiderAccountExitButton(recorder: recorder, action: .switchAccount)
@@ -545,6 +558,11 @@ private struct Tabs: View {
             selectedTab = .rider
         })
         .tint(RiderTheme.accent)
+        .modifier(RiderOfflineSharePrompt(recorder: recorder, online: connectionAvailable,
+                                         canShow: canOfferOfflineShare && !showingAccountMenu) { id in
+            riderPath = [.shareSession(id)]
+            selectedTab = .rider
+        })
         .alert("Rider", isPresented: Binding(
             get: { recorder.errorMessage != nil },
             set: { if !$0 { recorder.errorMessage = nil } }
@@ -701,6 +719,7 @@ struct GearPresetEditor: View {
 private struct RiderOfflineRide: View {
     @ObservedObject var recorder: SessionRecorder
     let canSignIn: Bool
+    let connectionAvailable: Bool
     let signIn: () -> Void
     @State private var path: [UUID] = []
 
@@ -750,6 +769,9 @@ private struct RiderOfflineRide: View {
             }
         }
         .tint(RiderTheme.accent)
+        .modifier(RiderOfflineSharePrompt(recorder: recorder, online: connectionAvailable, requiresSignIn: true) { _ in
+            signIn()
+        })
         .alert("Rider", isPresented: Binding(
             get: { recorder.errorMessage != nil },
             set: { if !$0 { recorder.errorMessage = nil } }
@@ -771,6 +793,53 @@ private struct RiderOfflineRide: View {
         }
         .navigationTitle("Каталки на iPhone")
         .toolbar(.visible, for: .navigationBar)
+    }
+}
+
+private struct RiderOfflineSharePrompt: ViewModifier {
+    @ObservedObject var recorder: SessionRecorder
+    let online: Bool
+    var canShow = true
+    var requiresSignIn = false
+    let share: (UUID) -> Void
+    @Environment(\.scenePhase) private var phase
+    @State private var offer: SessionSummary?
+    @State private var shownThisConnection = false
+
+    func body(content: Content) -> some View {
+        let pending = online && canShow && phase == .active && recorder.live == nil
+            && recorder.analyzingSessionID == nil && !shownThisConnection
+            ? recorder.history.first(where: \.canOfferOfflineShare) : nil
+        return content
+            .onChange(of: online) { _, value in
+                if !value { shownThisConnection = false; offer = nil }
+            }
+            .task(id: pending?.id) {
+                guard let pending, RiderCommunity.endpoint != nil else { return }
+                while !Task.isCancelled {
+                    let ready = (try? await RiderCommunity.checkHealth()) == true
+                    guard !Task.isCancelled else { return }
+                    if ready {
+                        shownThisConnection = true
+                        offer = pending
+                        return
+                    }
+                    do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                }
+            }
+            .alert("Поделиться офлайн-каталкой?", isPresented: Binding(
+                get: { offer != nil }, set: { if !$0 { offer = nil } }
+            ), presenting: offer) { session in
+                Button(requiresSignIn ? "Войти и создать пост" : "Создать пост") {
+                    share(session.id)
+                }
+                Button("Позже", role: .cancel) {}
+            } message: { session in
+                let spot = session.setup?.spot ?? ""
+                Text(spot.isEmpty
+                     ? "Связь вернулась. Каталка сохранена в истории."
+                     : "Связь вернулась. Каталка «\(spot)» сохранена в истории.")
+            }
     }
 }
 
@@ -1002,7 +1071,7 @@ private struct RecordingView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("Положите iPhone горизонтально и оставьте на 5 секунд.")
+                    Text("Положите iPhone горизонтально и держите неподвижно до окончания калибровки.")
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if let sensors = recorder.checkedSensors {
                         VStack(spacing: 20) {
@@ -1016,6 +1085,8 @@ private struct RecordingView: View {
                     }
                     if let message = recorder.sensorCheckMessage {
                         Text(message).font(.callout).foregroundStyle(.secondary)
+                    } else if recorder.sensorCheckRunning {
+                        ProgressView(recorder.motionCheckPercent == 100 ? "Проверяем барометр" : "Собираем показания датчиков")
                     } else if recorder.checkedCalibration != nil {
                         Label("Калибровка сохранена", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(RiderTheme.accent)
@@ -1030,7 +1101,8 @@ private struct RecordingView: View {
                         Text("Начать каталку").font(.headline).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent).controlSize(.large).tint(RiderTheme.action)
-                    .disabled(!recorder.hasRecordingSensors || (!recorder.automaticConditions && !recorder.manualWindValid))
+                    .disabled(recorder.sensorCheckRunning || !recorder.hasRecordingSensors ||
+                              (!recorder.automaticConditions && !recorder.manualWindValid))
                 }.padding(20)
             }
             .background(RiderTheme.canvas.ignoresSafeArea())
@@ -1154,7 +1226,8 @@ private struct RecordingView: View {
                         }
                         CalibrationRows(calibration: calibration)
                     } else if recorder.isCalibrating {
-                        ProgressView("Замрите на 3 секунды")
+                        ProgressView(recorder.calibrationMessage ?? "Ждём стабильные показания")
+                        Button("Отменить калибровку", action: recorder.cancelMotionCalibration)
                     } else {
                         Button("Калибровать телефон", action: recorder.calibrateMotion)
                             .disabled(!recorder.motionIsRecent)
@@ -1635,12 +1708,15 @@ private struct PersonalStatsView: View {
 
 
 struct SessionDetail: View {
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var recorder: SessionRecorder
     let originalSession: SessionSummary
     var canPublish = true
+    var composeOnOpen = false
     @State private var editingNotes = false
     @State private var editingSetup = false
     @State private var setupCopied = false
+    @State private var confirmingDeletion = false
 
     private var session: SessionSummary {
         recorder.history.first { $0.id == originalSession.id } ?? originalSession
@@ -1651,7 +1727,8 @@ struct SessionDetail: View {
         List {
             if canPublish, let highlight = RiderSessionHighlight.best(for: session, history: recorder.history) {
                 RiderSessionFinish(session: session, highlight: highlight, recorder: recorder,
-                                   unlocked: RiderMission.firstCompletions(in: recorder.history).contains { $0.id == session.id })
+                                   unlocked: RiderMission.firstCompletions(in: recorder.history).contains { $0.id == session.id },
+                                   composeOnOpen: composeOnOpen)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets())
             }
@@ -1672,6 +1749,13 @@ struct SessionDetail: View {
             Section {
                 DisclosureGroup("Подробнее") { sessionDetails }
             }.listRowBackground(RiderTheme.surface)
+            Section {
+                Button(role: .destructive) { confirmingDeletion = true } label: {
+                    Label("Удалить сессию", systemImage: "trash")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .disabled(recorder.analyzingSessionID == session.id || recorder.live?.id == session.id)
+            }.listRowBackground(RiderTheme.surface)
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
@@ -1680,6 +1764,13 @@ struct SessionDetail: View {
         .toolbarBackground(.visible, for: .navigationBar, .tabBar)
         .navigationTitle("Сессия")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Удалить сессию и её лог?", isPresented: $confirmingDeletion, titleVisibility: .visible) {
+            Button("Удалить сессию", role: .destructive) {
+                if recorder.delete(session.id) { dismiss() }
+            }
+        } message: {
+            Text("Запись и маршрут будут удалены из истории каталки.")
+        }
         .sheet(isPresented: $editingNotes) {
             NotesEditor(title: session.review?.title ?? "", notes: session.review?.notes ?? "") { title, notes in
                 recorder.saveNotes(title: title, notes: notes, for: session.id)
@@ -1969,11 +2060,13 @@ private struct RiderSessionFinish: View {
     let highlight: RiderSessionHighlight
     @ObservedObject var recorder: SessionRecorder
     let unlocked: Bool
+    var composeOnOpen = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var revealed = false
     @State private var draft: Draft?
     @State private var renderFailed = false
+    @State private var openedComposer = false
 
     private struct Draft: Identifiable {
         let id = UUID()
@@ -2014,6 +2107,10 @@ private struct RiderSessionFinish: View {
         }
         .task {
             withAnimation(reduceMotion ? nil : .spring(response: 0.55, dampingFraction: 0.58)) { revealed = true }
+            if composeOnOpen && !openedComposer {
+                openedComposer = true
+                compose()
+            }
         }
         .sheet(item: $draft) { draft in
             let spot = recorder.spots.first { $0.matches(session.setup) }
@@ -2021,7 +2118,8 @@ private struct RiderSessionFinish: View {
             let location = name.isEmpty ? nil : RiderPostLocation(name: name, latitude: spot?.latitude, longitude: spot?.longitude)
             RiderPostComposer(recorder: recorder, artwork: draft.image,
                               caption: Self.shareText(session: session, highlight: highlight, unlocked: unlocked),
-                              sessionEquipment: session.setup.flatMap(RiderPostEquipment.init(setup:)), location: location)
+                              sessionEquipment: session.setup.flatMap(RiderPostEquipment.init(setup:)), location: location,
+                              onSaved: { recorder.dismissOfflineShare(for: session.id) })
         }
     }
 

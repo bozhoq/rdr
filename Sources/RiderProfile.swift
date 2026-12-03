@@ -3,7 +3,7 @@ import PhotosUI
 import ImageIO
 import Security
 
-enum RiderDestination: Hashable { case statistics, session(UUID), invited(String) }
+enum RiderDestination: Hashable { case statistics, session(UUID), shareSession(UUID), invited(String) }
 
 private struct RiderPublication: Codable {
     let name: String
@@ -351,6 +351,7 @@ enum RiderCommunity {
         let text: String
         let postID: UUID?
         let attachment: RiderChatUpload?
+        let replyTo: UUID?
     }
 
     static func attachment(for message: UUID, with peer: String) async throws -> Data {
@@ -364,11 +365,32 @@ enum RiderCommunity {
     }
 
     static func sendMessage(to peer: String, id: UUID, text: String, post: UUID?,
-                            attachment: RiderChatUpload? = nil) async throws -> [RiderMessage] {
-        let body = try JSONEncoder().encode(MessageBody(text: text, postID: post, attachment: attachment))
+                            attachment: RiderChatUpload? = nil, replyTo: UUID? = nil) async throws -> [RiderMessage] {
+        let body = try JSONEncoder().encode(MessageBody(text: text, postID: post, attachment: attachment, replyTo: replyTo))
         let data = try await requestData("messages/\(peer)/\(id.uuidString.lowercased())", method: "PUT",
                                          body: body, timeout: attachment == nil ? 12 : 60)
         return try JSONDecoder().decode([RiderMessage].self, from: data)
+    }
+
+    static func earlierFavorites(before message: RiderMessage, account: String) async throws -> [RiderMessage] {
+        struct Cursor: Encodable { let id: UUID; let createdAt: TimeInterval }
+        let cursor = Cursor(id: message.id, createdAt: message.createdAt)
+        return try await decode("messages/\(account)/history", method: "POST", body: JSONEncoder().encode(cursor))
+    }
+
+    static func pinMessage(_ id: UUID, with peer: String, pinned: Bool) async throws -> [RiderMessage] {
+        try await decode("messages/\(peer)/\(id.uuidString.lowercased())/pin", method: pinned ? "PUT" : "DELETE")
+    }
+
+    static func removeMessage(_ id: UUID, with peer: String, forEveryone: Bool) async throws -> [RiderMessage] {
+        let path = "messages/\(peer)/\(id.uuidString.lowercased())"
+        return try await decode(forEveryone ? path : path + "/hide", method: forEveryone ? "DELETE" : "PUT")
+    }
+
+    static func forwardMessage(_ message: UUID, from peer: String, to recipient: String, id: UUID) async throws {
+        let body = try JSONEncoder().encode(["recipient": recipient, "id": id.uuidString.lowercased()])
+        _ = try await requestData("messages/\(peer)/\(message.uuidString.lowercased())/forward",
+                                  method: "PUT", body: body, timeout: 60)
     }
 
     static func decode<T: Decodable>(_ path: String, method: String = "GET", body: Data? = nil) async throws -> T {
@@ -904,7 +926,6 @@ struct RiderProfileView: View {
         let statsVisible = mine.map { $0.profile.statsPublic ?? true } ?? false
         let recordsVisible = mine?.profile.recordsPublic ?? true
         return Section("Видимость") {
-            Toggle("Публичный профиль", isOn: Binding(get: { visible }, set: { updateVisibility(profile: $0) }))
             Toggle("Публичная статистика", isOn: Binding(get: { statsVisible }, set: { updateVisibility(stats: $0) }))
             Toggle("Публичные рекорды", isOn: Binding(get: { recordsVisible }, set: { updateVisibility(records: $0) }))
             Text("Открой статистику, чтобы показать графики по ветру, спотам и комплектам. Публичные рекорды показываются в профиле и дают участие в «Топах».")
@@ -937,7 +958,7 @@ struct RiderProfileView: View {
         }
     }
 
-    private func updateVisibility(profile: Bool? = nil, stats: Bool? = nil, records: Bool? = nil) {
+    private func updateVisibility(stats: Bool? = nil, records: Bool? = nil) {
         guard !savingProfile else { return }
         Task {
             if loadingProfile {
@@ -945,18 +966,17 @@ struct RiderProfileView: View {
                 guard !loadingProfile else { return }
             }
             guard mine != nil else {
-                await saveProfile(publicProfile: profile ?? false, statsPublic: stats ?? false, recordsPublic: records)
+                await saveProfile(publicProfile: draftPublicProfile, statsPublic: stats ?? false, recordsPublic: records)
                 return
             }
             savingProfile = true
             profileError = nil
             defer { savingProfile = false }
-            let flags = ["publicProfile": profile, "statsPublic": stats, "recordsPublic": records].compactMapValues { $0 }
+            let flags = ["statsPublic": stats, "recordsPublic": records].compactMapValues { $0 }
             do {
                 let result: CommunityState = try await RiderCommunity.decode(
                     "me", method: "PATCH", body: JSONEncoder().encode(flags))
                 mine = result.mine
-                if let profile { draftPublicProfile = profile }
                 social.statisticsRefresh += 1
                 if records != nil { social.statisticsSynced += 1 }
                 await social.refreshReposts()

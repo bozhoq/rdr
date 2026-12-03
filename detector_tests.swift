@@ -61,6 +61,27 @@ enum DetectorTests {
         do { _ = try MotionCalibration.measure(calibrationGap); check(false, "A clock gap must invalidate calibration") }
         catch MotionCalibration.Failure.timing { check(true, "Reject gaps even when average sensor rate is high") }
 
+        var waiting = MotionCalibration.Window(minimumDuration: 5, requiresFlatPhone: true)
+        var completed: MotionCalibration?
+        for i in 0...1401 {
+            let reading = i < 900 ? sample(Double(i) / 100, 1.02, angle: 0.4)
+                                  : sample(Double(i) / 100, 1.02)
+            if case let .ready(calibration) = waiting.append(reading) {
+                completed = calibration
+                break
+            }
+        }
+        check(completed?.completedAtSeconds == 14, "Calibration keeps waiting beyond the old deadline for five stable seconds")
+        var afterGap = MotionCalibration.Window()
+        var gapResult: MotionCalibration?
+        for i in Array(0...200) + Array(230...531) {
+            if case let .ready(calibration) = afterGap.append(sample(Double(i) / 100, 1.02)) {
+                gapResult = calibration
+                break
+            }
+        }
+        check((gapResult?.completedAtSeconds ?? 0) >= 5.3, "Calibration restarts its measurement window after a timestamp gap")
+
         let standard = trace()
         let detected = run(standard)
         check(detected.count == 1, "Expected one unloading and return")

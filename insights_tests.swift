@@ -14,6 +14,13 @@ import FoundationXML
         LocationSample(timestamp: origin.addingTimeInterval(t), latitude: lat, longitude: lon, horizontalAccuracyMeters: accuracy, speedMetersPerSecond: speed, speedAccuracyMetersPerSecond: speedAccuracy)
     }
     static func main() throws {
+        check(KiteCatalog.models(matching: "gts").contains { $0.title == "CORE GTS5" },
+              "Model names are searchable without the kite brand")
+        check(KiteCatalog.models(matching: "Core GTS 5").first?.title == "CORE GTS5",
+              "Spaced model numbers match the catalogue spelling")
+        check(BoardCatalog.models(matching: "Choice").contains { $0.title == "CORE Choice 5" },
+              "Board models are searchable without the brand")
+
         let event = JumpCandidate(startSeconds: 3, endSeconds: 5.8, minimumLoadG: 0.2,
                                   returnPeakG: 4, maximumRotationRadiansPerSecond: 2)
         func altitude(_ time: Double, _ meters: Double) -> AltitudeSample {

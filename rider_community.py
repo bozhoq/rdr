@@ -93,6 +93,21 @@ CREATE TABLE IF NOT EXISTS message_reactions(
     emoji TEXT NOT NULL,
     PRIMARY KEY(message, owner)
 );
+CREATE TABLE IF NOT EXISTS message_hides(
+    owner TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    message TEXT NOT NULL REFERENCES direct_messages(id) ON DELETE CASCADE,
+    PRIMARY KEY(owner, message)
+);
+CREATE TABLE IF NOT EXISTS message_context(
+    message TEXT PRIMARY KEY REFERENCES direct_messages(id) ON DELETE CASCADE,
+    reply_to TEXT, forwarded_from TEXT
+);
+CREATE TABLE IF NOT EXISTS message_pins(
+    first TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    second TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    message TEXT NOT NULL REFERENCES direct_messages(id) ON DELETE CASCADE,
+    PRIMARY KEY(first, second)
+);
 CREATE TABLE IF NOT EXISTS message_receipts(
     message TEXT PRIMARY KEY REFERENCES direct_messages(id) ON DELETE CASCADE,
     read INTEGER NOT NULL DEFAULT 0
@@ -314,7 +329,7 @@ def season_credit(db, owner, year, start, end):
     return {"year": year, "followers": followers}
 
 
-def season_rankings(db, start, end, year, viewer=None):
+def season_rankings(db, start, end, year, viewer=None, following=None):
     rows = db.execute("""WITH followers AS (
         SELECT target, count(*) AS n
         FROM follow_activity
@@ -329,9 +344,10 @@ def season_rankings(db, start, end, year, viewer=None):
         LEFT JOIN season_scores s ON s.owner=p.id AND s.year=?
         LEFT JOIN followers f ON f.target=p.id
         WHERE coalesce(json_extract(p.document,'$.recordsPublic'),1)=1
+          AND (? IS NULL OR EXISTS (SELECT 1 FROM follows f WHERE f.owner=? AND f.target=p.id))
     )
     , places AS (SELECT *,row_number() OVER (ORDER BY points DESC,id) AS position FROM ranked)
-    SELECT id,document,points,position FROM places WHERE position<=50 OR id=? ORDER BY position""", (start, end, year, viewer))
+    SELECT id,document,points,position FROM places WHERE position<=50 OR id=? ORDER BY position""", (start, end, year, following, following, viewer))
     output = []
     for rider, document, points, position in rows:
         profile = json.loads(document)
@@ -702,12 +718,14 @@ def activity(db, owner):
 
 def inbox(db, owner):
     query = """WITH dialogs AS (
-        SELECT recipient AS peer, created_at FROM direct_messages WHERE sender=?
-        UNION ALL SELECT sender, created_at FROM direct_messages WHERE recipient=?
+        SELECT recipient AS peer, created_at FROM direct_messages m WHERE sender=?
+            AND recipient<>sender AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=? AND h.message=m.id)
+        UNION ALL SELECT sender, created_at FROM direct_messages m WHERE recipient=?
+            AND sender<>recipient AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=? AND h.message=m.id)
     )
     SELECT p.id,p.document FROM profiles p JOIN dialogs d ON d.peer=p.id
     GROUP BY p.id ORDER BY max(d.created_at) DESC,p.id LIMIT 60"""
-    return [rider_card(*row) for row in db.execute(query, (owner, owner))]
+    return [rider_card(*row) for row in db.execute(query, (owner,) * 4)]
 
 
 def deliver_inbox(db, owner):
@@ -719,7 +737,8 @@ def deliver_inbox(db, owner):
 def unread_summary(db, owner):
     deliver_inbox(db, owner)
     messages = dict(db.execute("""SELECT m.sender,count(*) FROM direct_messages m
-        JOIN message_receipts x ON x.message=m.id WHERE m.recipient=? AND x.read=0
+        JOIN message_receipts x ON x.message=m.id WHERE m.recipient=? AND x.read=0 AND m.sender<>m.recipient
+          AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=m.recipient AND h.message=m.id)
         GROUP BY m.sender""", (owner,)))
     activity_count = db.execute(f"""SELECT count(*) FROM rider_alert_events e
         WHERE e.owner=? AND e.kind<>'message' AND {rider_discovery.VISIBLE}
@@ -746,38 +765,79 @@ def story_viewers(db, key, offset):
         JOIN stories s ON s.id=v.story WHERE v.story=? AND v.viewer<>s.owner
         ORDER BY v.viewer LIMIT 31 OFFSET ?""", (key, offset))
     for viewer, document, liked in rows:
-        rider = json.loads(document)
-        people.append(dict(person={"id":viewer, "name":rider["name"], "username":rider.get("username")},
-                           liked=bool(liked)))
+        people.append(dict(person=rider_card(viewer, document), liked=bool(liked)))
     return {"people":people[:30], "nextOffset":offset+30 if len(people)>30 else None}
 
 
 MESSAGE_EMOJIS = ("❤️", "😂", "🎉", "😢", "😮", "😅", "😊")
 
 
+EMOJI_BASE = r"[\U0001f170-\U0001f251\U0001f300-\U0001faff\u2194-\u2199\u2300-\u23ff\u25a0-\u27bf\u2934\u2935\u2b00-\u2bff\u3030\u303d\u3297\u3299©®™ℹ]"
+EMOJI_UNIT = EMOJI_BASE + r"\ufe0f?[\U0001f3fb-\U0001f3ff]?"
+EMOJI_REACTION = re.compile(
+    rf"(?:{EMOJI_UNIT}(?:\u200d{EMOJI_UNIT})*|[#*0-9]\ufe0f?\u20e3|"
+    r"[\U0001f1e6-\U0001f1ff]{2}|\U0001f3f4[\U000e0061-\U000e007a]+\U000e007f)"
+)
+
+
 def reaction_summary(mine, other):
+    emojis = [emoji for emoji in dict.fromkeys((*MESSAGE_EMOJIS, mine, other))
+              if emoji and emoji in (mine, other)]
     return [{"emoji": emoji, "count": int(mine == emoji) + int(other == emoji), "mine": mine == emoji}
-            for emoji in MESSAGE_EMOJIS if emoji in (mine, other)]
+            for emoji in emojis]
 
 
-def thread(db, owner, peer):
-    query = """SELECT m.id,m.sender,m.body,m.created_at,m.post,a.filename,a.content_type,length(a.data),x.message IS NOT NULL,coalesce(x.read,0),own.emoji,other.emoji
+def visible_message(db, owner, peer, key):
+    return db.execute("""SELECT m.sender,m.body,m.post FROM direct_messages m WHERE m.id=?
+        AND ((m.sender=? AND m.recipient=?) OR (m.sender=? AND m.recipient=?))
+        AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=? AND h.message=m.id)""",
+        (key, owner, peer, peer, owner, owner)).fetchone()
+
+
+def hide_chat_messages(db, owner, peer, key=None):
+    db.execute("""INSERT OR IGNORE INTO message_hides
+        SELECT ?,id FROM direct_messages
+        WHERE ((sender=? AND recipient=?) OR (sender=? AND recipient=?))
+            AND (? IS NULL OR id=?)""", (owner, owner, peer, peer, owner, key, key))
+    db.execute("""DELETE FROM rider_alert_events WHERE owner=? AND kind='message'
+        AND event_key IN (SELECT 'message:'||message FROM message_hides WHERE owner=?)""", (owner, owner))
+
+
+def thread(db, owner, peer, before=None):
+    before_date, before_id = before or (None, None)
+    query = """SELECT m.id,m.sender,m.body,m.created_at,m.post,a.filename,a.content_type,length(a.data),
+        x.message IS NOT NULL,coalesce(x.read,0),own.emoji,other.emoji,c.reply_to,c.forwarded_from,
+        pm.message IS NOT NULL, quote.id,quote.sender,substr(quote.body,1,160),
+        quote.post IS NOT NULL,qa.content_type
     FROM direct_messages m LEFT JOIN message_attachments a ON a.message=m.id
     LEFT JOIN message_receipts x ON x.message=m.id
     LEFT JOIN message_reactions own ON own.message=m.id AND own.owner=?
-    LEFT JOIN message_reactions other ON other.message=m.id AND other.owner=?
-    WHERE (m.sender=? AND m.recipient=?) OR (m.sender=? AND m.recipient=?)
-    ORDER BY m.created_at DESC,m.id DESC LIMIT 100"""
+    LEFT JOIN message_reactions other ON other.message=m.id AND other.owner=? AND m.sender<>m.recipient
+    LEFT JOIN message_context c ON c.message=m.id
+    LEFT JOIN message_pins pm ON pm.message=m.id
+    LEFT JOIN direct_messages quote ON quote.id=c.reply_to
+        AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=? AND h.message=quote.id)
+    LEFT JOIN message_attachments qa ON qa.message=quote.id
+    WHERE ((m.sender=? AND m.recipient=?) OR (m.sender=? AND m.recipient=?))
+        AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=? AND h.message=m.id)
+        AND (? IS NULL OR (m.created_at,m.id)<(?,?))
+    ORDER BY (? IS NULL AND pm.message IS NOT NULL) DESC,m.created_at DESC,m.id DESC LIMIT 100"""
     shared = {}
     output = []
-    for key, sender, body, date, post, filename, mime, size, delivered, read, mine, theirs in reversed(
-            list(db.execute(query, (owner, peer, owner, peer, peer, owner)))):
+    rows = db.execute(query, (owner, peer, owner, owner, peer, peer, owner, owner,
+                              before_date, before_date, before_id, before_date))
+    for (key, sender, body, date, post, filename, mime, size, delivered, read, mine, theirs,
+         reply_id, forwarded, pinned, quote_id, author, quote_text, quote_post, quote_media) in sorted(
+             rows, key=lambda row: (row[3], row[0])):
         if post and post not in shared:
             shared[post] = next(iter(feed(db, owner, "single", post)), None)
         entry = shared.get(post)
+        quote = dict(id=reply_id, mine=author == owner, text=quote_text, post=bool(quote_post),
+                     contentType=quote_media, available=quote_id is not None) if reply_id else None
         output.append({"id": key, "mine": sender == owner, "text": body, "createdAt": date, "postID": post,
                        "postCaption": entry["post"]["caption"] if entry else None, "sharedPost": entry,
-                       "delivered": bool(delivered), "read": bool(read),
+                       "delivered": bool(delivered), "read": bool(read), "actionsAvailable": True,
+                       "reply": quote, "forwarded": bool(forwarded), "pinned": bool(pinned),
                        "reactions": reaction_summary(mine, theirs),
                        "attachment": {"filename": filename, "contentType": mime, "size": size} if filename else None})
     return output
@@ -813,12 +873,41 @@ def comments(db, post_id, owner):
     return output
 
 
-def top_rows(db, raw, viewer=None):
-    if isinstance(raw, dict) and raw.get("metric") == "rank":
+KITE_SIZE_SUFFIX = re.compile(r"\s*(?:·\s*|\s+)(\d{1,2}(?:[.,]\d+)?)\s*(?:м²|m²|м2|m2|м|m)$", re.IGNORECASE)
+
+
+def kite_model(title):
+    return KITE_SIZE_SUFFIX.sub("", title or "").strip().casefold()
+
+
+def kite_size(title):
+    match = KITE_SIZE_SUFFIX.search(title or "")
+    return float(match[1].replace(",", ".")) if match else None
+
+
+def top_spots(raw):
+    if raw is None:
+        return None, None
+    if not isinstance(raw, dict):
+        raise ValueError("invalid spot selection")
+    ids, names = raw.get("ids"), raw.get("names")
+    if (not isinstance(ids, list) or not isinstance(names, list) or len(ids) > 500 or len(names) > 500
+            or any(not isinstance(name, str) or not 1 <= len(name) <= 100 for name in names)):
+        raise ValueError("invalid spot selection")
+    return json.dumps([identifier(key) for key in ids]), json.dumps([name.strip().casefold() for name in names])
+
+
+def top_rows(db, raw, viewer=None, requester=None):
+    if not isinstance(raw, dict) or type(raw.get("followingOnly", False)) is not bool:
+        raise ValueError("invalid filters")
+    following = requester if raw.get("followingOnly") else None
+    if raw.get("followingOnly") and following is None:
+        raise ValueError("following filter requires an account")
+    if raw.get("metric") == "rank":
         year, start, end = season_at(time.time())
         if type(raw.get("season")) is not int:
             raise ValueError("invalid season")
-        return season_rankings(db, start, end, year, viewer) if raw["season"] == year else []
+        return season_rankings(db, start, end, year, viewer, following) if raw["season"] == year else []
     columns = {"height": "r.height", "airtime": "r.airtime", "distance": "d.distance"}
     if not isinstance(raw, dict) or not isinstance(raw.get("metric"), str) or raw["metric"] not in columns:
         raise ValueError("invalid metric")
@@ -841,6 +930,39 @@ def top_rows(db, raw, viewer=None):
     if spot is not None and (not isinstance(spot, str) or len(spot) > 100):
         raise ValueError("invalid spot")
     name = spot.strip().casefold() if spot else None
+    country_ids, country_names = top_spots(raw.get("countrySpots"))
+    group_ids, group_names = top_spots(raw.get("spotGroup"))
+    brand, model, area = raw.get("kiteBrand"), raw.get("kiteModel"), raw.get("kiteSize")
+    if any(value is not None and (not isinstance(value, str) or not 1 <= len(value.strip()) <= 100)
+           for value in (brand, model)):
+        raise ValueError("invalid kite")
+    if area is not None and not number(area, 1, 40):
+        raise ValueError("invalid kite size")
+    brand = brand.strip().casefold() if brand else None
+    model = model.strip().casefold() if model else None
+    clauses = []
+    values = [start_at, end_at, spot_id, name, spot_id, spot_id, name]
+    for ids, names in ((country_ids, country_names), (group_ids, group_names)):
+        if ids is not None:
+            clauses.append("""AND (r.spot_id IN (SELECT value FROM json_each(?))
+                OR (r.spot_id IS NULL AND r.spot_name IN (SELECT value FROM json_each(?))))""")
+            values.extend((ids, names))
+    if following:
+        clauses.append("AND EXISTS (SELECT 1 FROM follows f WHERE f.owner=? AND f.target=r.owner)")
+        values.append(following)
+    if model or brand:
+        db.create_function("kite_model", 1, kite_model, deterministic=True)
+        if model:
+            clauses.append("AND kite_model(d.kite)=?")
+            values.append(model)
+        else:
+            clauses.append("AND (kite_model(d.kite)=? OR instr(kite_model(d.kite),?)=1)")
+            values.extend((brand, brand + " "))
+    if area is not None:
+        db.create_function("kite_size", 1, kite_size, deterministic=True)
+        clauses.append("AND kite_size(d.kite)=?")
+        values.append(area)
+    predicates = " ".join(clauses)
     query = f"""WITH ranked AS (
         SELECT p.id,p.document,r.height,r.airtime,d.distance,d.kite,d.board,r.session_id,r.spot_name,
                ROW_NUMBER() OVER (PARTITION BY r.owner ORDER BY {selected} DESC,r.started_at DESC,r.session_id) AS place
@@ -850,11 +972,12 @@ def top_rows(db, raw, viewer=None):
           AND coalesce(json_extract(p.document,'$.recordsPublic'),1)=1
           AND ((? IS NULL AND ? IS NULL) OR r.spot_id=?
                OR ((r.spot_id IS NULL OR ? IS NULL) AND r.spot_name=?))
+          {predicates}
         )
         , places AS (SELECT *,row_number() OVER (ORDER BY {metric} DESC,id) AS position FROM ranked WHERE place=1)
         SELECT id,document,height,airtime,distance,kite,board,session_id,spot_name,position FROM places
         WHERE position<=50 OR id=? ORDER BY position"""
-    rows = db.execute(query, (start_at, end_at, spot_id, name, spot_id, spot_id, name, viewer))
+    rows = db.execute(query, (*values, viewer))
     output = []
     for owner, doc, height, airtime, distance, kite, board, session_id, spot, position in rows:
         profile = json.loads(doc)
@@ -980,6 +1103,8 @@ def application(env, start_response):
     rider_path = re.fullmatch(r"/riders/([a-z0-9_]{2,64})(?:/(followers|following))?", path)
     attachment_path = re.fullmatch(r"/messages/([0-9a-f]{64})/([a-fA-F0-9-]{36})/attachment", path)
     message_reaction = re.fullmatch(r"/messages/([0-9a-f]{64})/([a-fA-F0-9-]{36})/reaction", path)
+    favorites_history = re.fullmatch(r"/messages/([0-9a-f]{64})/history", path)
+    message_action = re.fullmatch(r"/messages/([0-9a-f]{64})/([a-fA-F0-9-]{36})/(pin|forward|hide)", path)
     direct_path = re.fullmatch(r"/messages/([0-9a-f]{64})(?:/([a-fA-F0-9-]{36}))?", path)
     media_path = re.fullmatch(r"/posts/([a-fA-F0-9-]{36})/(photo|video)", path)
     comment_path = re.fullmatch(r"/posts/([a-fA-F0-9-]{36})/comments(?:/([a-fA-F0-9-]{36}))?", path)
@@ -1384,6 +1509,74 @@ def application(env, start_response):
                 return send("200 OK", activity(db, owner))
             elif (path, method) == ("/messages", "GET"):
                 return send("200 OK", inbox(db, owner))
+            elif method == "POST" and favorites_history:
+                if favorites_history[1] != owner:
+                    return send("404 Not Found", {"error": "unknown chat"})
+                try:
+                    raw = read_json(env, 512)
+                    date, key = raw["createdAt"], identifier(raw["id"])
+                    if not number(date, 0, 4e9):
+                        raise ValueError()
+                except (KeyError, ValueError, TypeError):
+                    return send("400 Bad Request", {"error": "invalid history cursor"})
+                return send("200 OK", thread(db, owner, owner, before=(date, key)))
+            elif message_action:
+                peer, raw_id, action = message_action.groups()
+                try:
+                    message_id = identifier(raw_id)
+                except ValueError:
+                    return send("404 Not Found", {"error": "unknown message"})
+                if (action, method) not in (("pin", "PUT"), ("pin", "DELETE"), ("forward", "PUT"), ("hide", "PUT")):
+                    return send("405 Method Not Allowed", {"error": "invalid message action"})
+                db.execute("BEGIN IMMEDIATE")
+                source = visible_message(db, owner, peer, message_id)
+                if action != "forward" and source is None:
+                    return send("404 Not Found", {"error": "unknown message"})
+                if action == "hide":
+                    if owner == peer:
+                        db.execute("DELETE FROM direct_messages WHERE id=?", (message_id,))
+                    else:
+                        hide_chat_messages(db, owner, peer, message_id)
+                elif action == "pin":
+                    pair = sorted((owner, peer))
+                    if method == "PUT":
+                        db.execute("""INSERT INTO message_pins VALUES (?,?,?)
+                            ON CONFLICT(first,second) DO UPDATE SET message=excluded.message""",
+                                   (*pair, message_id))
+                    else:
+                        db.execute("DELETE FROM message_pins WHERE first=? AND second=? AND message=?",
+                                   (*pair, message_id))
+                else:
+                    try:
+                        raw = read_json(env, 512)
+                        recipient, key = raw["recipient"], identifier(raw["id"])
+                        if not isinstance(recipient, str) or not re.fullmatch(r"[0-9a-f]{64}", recipient):
+                            raise ValueError()
+                    except (KeyError, ValueError, TypeError):
+                        return send("400 Bad Request", {"error": "invalid forwarding request"})
+                    existing = db.execute("""SELECT m.sender,m.recipient,c.forwarded_from
+                        FROM direct_messages m LEFT JOIN message_context c ON c.message=m.id WHERE m.id=?""",
+                                          (key,)).fetchone()
+                    if existing:
+                        if existing != (owner, recipient, message_id):
+                            return send("409 Conflict", {"error": "message ID is taken"})
+                        return send("200 OK", {"sent": True})
+                    if source is None:
+                        return send("404 Not Found", {"error": "unknown message"})
+                    if not db.execute("SELECT 1 FROM profiles WHERE id=?", (recipient,)).fetchone():
+                        return send("404 Not Found", {"error": "unknown recipient"})
+                    if recipient != owner and not db.execute("SELECT 1 FROM public_profiles WHERE id=?", (owner,)).fetchone():
+                        return send("403 Forbidden", {"error": "publish a profile first"})
+                    _, body, post = source
+                    if post and not feed(db, owner, "single", post):
+                        return send("404 Not Found", {"error": "unknown post"})
+                    db.execute("INSERT INTO direct_messages VALUES (?,?,?,?,?,?)",
+                               (key, owner, recipient, time.time(), body, post))
+                    db.execute("INSERT INTO message_context (message,forwarded_from) VALUES (?,?)", (key, message_id))
+                    db.execute("""INSERT INTO message_attachments SELECT ?,filename,content_type,data
+                        FROM message_attachments WHERE message=?""", (key, message_id))
+                    return send("200 OK", {"sent": True})
+                return send("200 OK", thread(db, owner, peer))
             elif message_reaction:
                 if method not in ("PUT", "DELETE"):
                     return send("405 Method Not Allowed", {"error": "invalid reaction method"})
@@ -1393,16 +1586,14 @@ def application(env, start_response):
                 except ValueError:
                     return send("404 Not Found", {"error": "unknown message"})
                 db.execute("BEGIN IMMEDIATE")
-                if not db.execute("""SELECT 1 FROM direct_messages WHERE id=?
-                    AND ((sender=? AND recipient=?) OR (sender=? AND recipient=?))""",
-                                  (message_id, owner, peer, peer, owner)).fetchone():
+                if visible_message(db, owner, peer, message_id) is None:
                     return send("404 Not Found", {"error": "unknown message"})
                 emoji = None
                 if method == "PUT":
                     try:
                         raw = read_json(env, 256)
                         emoji = raw.get("emoji") if isinstance(raw, dict) else None
-                        if emoji not in MESSAGE_EMOJIS:
+                        if not isinstance(emoji, str) or len(emoji) > 32 or not EMOJI_REACTION.fullmatch(emoji):
                             raise ValueError("unknown emoji")
                     except (ValueError, TypeError, RecursionError):
                         return send("400 Bad Request", {"error": "invalid emoji"})
@@ -1410,7 +1601,8 @@ def application(env, start_response):
                         ON CONFLICT(message,owner) DO UPDATE SET emoji=excluded.emoji""", (message_id, owner, emoji))
                 else:
                     db.execute("DELETE FROM message_reactions WHERE message=? AND owner=?", (message_id, owner))
-                other = db.execute("SELECT emoji FROM message_reactions WHERE message=? AND owner=?", (message_id, peer)).fetchone()
+                other = db.execute("SELECT emoji FROM message_reactions WHERE message=? AND owner=?",
+                                   (message_id, peer)).fetchone() if peer != owner else None
                 return send("200 OK", reaction_summary(emoji, other[0] if other else None))
             elif method == "GET" and attachment_path:
                 peer, message_id = attachment_path.groups()
@@ -1418,9 +1610,9 @@ def application(env, start_response):
                     message_id = identifier(message_id)
                 except ValueError:
                     return send("404 Not Found", {"error": "unknown attachment"})
-                row = db.execute("""SELECT a.data FROM message_attachments a JOIN direct_messages m ON m.id=a.message
-                    WHERE m.id=? AND ((m.sender=? AND m.recipient=?) OR (m.sender=? AND m.recipient=?))""",
-                    (message_id, owner, peer, peer, owner)).fetchone()
+                if visible_message(db, owner, peer, message_id) is None:
+                    return send("404 Not Found", {"error": "unknown attachment"})
+                row = db.execute("SELECT data FROM message_attachments WHERE message=?", (message_id,)).fetchone()
                 if row is None:
                     return send("404 Not Found", {"error": "unknown attachment"})
                 blob, = row
@@ -1430,8 +1622,24 @@ def application(env, start_response):
                 return [blob]
             elif direct_path:
                 peer, message_id = direct_path.groups()
-                if (method, bool(message_id)) not in (("GET", False), ("PUT", True)):
+                if method == "DELETE" and message_id is None and peer != owner:
+                    db.execute("BEGIN IMMEDIATE")
+                    hide_chat_messages(db, owner, peer)
+                    return send("200 OK", unread_summary(db, owner))
+                if (method, bool(message_id)) not in (("GET", False), ("PUT", True), ("DELETE", True)):
                     return send("405 Method Not Allowed", {"error": "invalid messages method"})
+                if method == "DELETE":
+                    try:
+                        message_id = identifier(message_id)
+                    except ValueError:
+                        return send("404 Not Found", {"error": "unknown message"})
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute("SELECT sender,recipient FROM direct_messages WHERE id=?", (message_id,)).fetchone()
+                    if row == (owner, peer):
+                        db.execute("DELETE FROM direct_messages WHERE id=?", (message_id,))
+                    elif row == (peer, owner):
+                        return send("403 Forbidden", {"error": "cannot delete this message for both"})
+                    return send("200 OK", thread(db, owner, peer))
                 if method == "PUT":
                     try:
                         message_id = identifier(message_id)
@@ -1439,6 +1647,7 @@ def application(env, start_response):
                         if not isinstance(raw, dict) or not isinstance(raw.get("text"), str):
                             raise ValueError("invalid message")
                         body = raw["text"].strip()
+                        reply_to = identifier(raw["replyTo"]) if raw.get("replyTo") is not None else None
                         shared = identifier(raw["postID"]) if raw.get("postID") is not None else None
                         attachment = message_attachment(raw["attachment"]) if raw.get("attachment") is not None else None
                         if len(body) > 1000 or not (body or shared or attachment):
@@ -1446,15 +1655,21 @@ def application(env, start_response):
                     except (ValueError, TypeError, RecursionError):
                         return send("400 Bad Request", {"error": "invalid message"})
                     db.execute("BEGIN IMMEDIATE")
-                    if not db.execute("SELECT 1 FROM public_profiles WHERE id=?", (owner,)).fetchone():
+                    if peer != owner and not db.execute("SELECT 1 FROM public_profiles WHERE id=?", (owner,)).fetchone():
                         return send("403 Forbidden", {"error": "publish a profile first"})
-                    if peer == owner or not db.execute("SELECT 1 FROM profiles WHERE id=?", (peer,)).fetchone():
+                    if not db.execute("SELECT 1 FROM profiles WHERE id=?", (peer,)).fetchone():
                         return send("404 Not Found", {"error": "unknown recipient"})
                     if shared and not feed(db, owner, "single", shared):
                         return send("404 Not Found", {"error": "unknown post"})
                     changed = db.execute("INSERT INTO direct_messages VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
                                          (message_id, owner, peer, time.time(), body, shared))
                     if changed.rowcount:
+                        if reply_to:
+                            if reply_to == message_id or visible_message(db, owner, peer, reply_to) is None:
+                                db.execute("DELETE FROM direct_messages WHERE id=?", (message_id,))
+                                return send("404 Not Found", {"error": "unknown message to reply to"})
+                            db.execute("INSERT INTO message_context (message,reply_to) VALUES (?,?)",
+                                       (message_id, reply_to))
                         if attachment is not None:
                             db.execute("INSERT INTO message_attachments VALUES (?,?,?,?)", (message_id, *attachment))
                     else:
@@ -1463,7 +1678,9 @@ def application(env, start_response):
                             (message_id, owner, peer, body, shared)).fetchone()
                         previous = db.execute("SELECT filename,content_type,data FROM message_attachments WHERE message=?",
                                               (message_id,)).fetchone()
-                        if not same_message or previous != attachment:
+                        context = db.execute("SELECT reply_to,forwarded_from FROM message_context WHERE message=?",
+                                             (message_id,)).fetchone() or (None, None)
+                        if not same_message or previous != attachment or context != (reply_to, None):
                             return send("409 Conflict", {"error": "message ID is taken"})
                 deliver_inbox(db, owner)
                 return send("200 OK", thread(db, owner, peer))
@@ -1507,12 +1724,14 @@ def application(env, start_response):
                 return send("200 OK", {"reposted": method == "PUT"})
             elif (path, method) == ("/tops", "POST"):
                 try:
-                    filters = read_json(env, 4096)
+                    filters = read_json(env, 65536)
                     personal = isinstance(filters, dict) and filters.get("withMyPlace") is True
-                    rows = top_rows(db, filters, owner if personal else None)
+                    rows = top_rows(db, filters, owner if personal else None, requester=owner)
                     if personal:
                         rows = {"leaders": [r for r in rows if r["position"] <= 50],
                                 "myPlace": next((r["position"] for r in rows if r["id"] == owner), None)}
+                        if filters.get("filtersVersion") == 2:
+                            rows["filtersVersion"] = 2
                 except (ValueError, RecursionError):
                     return send("400 Bad Request", {"error": "invalid filters"})
                 return send("200 OK", rows)

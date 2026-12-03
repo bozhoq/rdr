@@ -45,6 +45,11 @@ struct RiderPerson: Decodable, Identifiable, Hashable {
     var premium: Bool? = nil
 
     var handle: String { riderHandle(username, or: name) }
+
+    static func favorites(accountID: String) -> Self? {
+        guard accountID.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else { return nil }
+        return Self(id: accountID, name: "Избранное", username: nil, avatar: nil)
+    }
 }
 
 private func riderHandle(_ username: String?, or name: String) -> String {
@@ -161,6 +166,26 @@ struct RiderMessageReaction: Decodable, Identifiable {
     var id: String { emoji }
 }
 
+fileprivate struct RiderForwardSelection: Identifiable {
+    let id = UUID()
+    let peer: String
+    let messages: [UUID]
+}
+
+struct RiderMessageQuote: Decodable {
+    let id: UUID
+    let mine: Bool
+    let text: String?
+    let post: Bool
+    let contentType: String?
+    let available: Bool
+
+    var preview: String {
+        guard available else { return "Сообщение недоступно" }
+        return RiderMessage.preview(text ?? "", post: post, contentType: contentType)
+    }
+}
+
 struct RiderMessage: Decodable, Identifiable {
     let id: UUID
     let mine: Bool
@@ -172,6 +197,21 @@ struct RiderMessage: Decodable, Identifiable {
     var delivered: Bool?
     var read: Bool?
     var reactions: [RiderMessageReaction]?
+    var actionsAvailable: Bool?
+    var reply: RiderMessageQuote?
+    var forwarded: Bool?
+    var pinned: Bool?
+
+    var preview: String { Self.preview(text, post: postID != nil, contentType: attachment?.contentType) }
+
+    static func preview(_ text: String, post: Bool, contentType: String?) -> String {
+        if !text.isEmpty { return text }
+        if post { return "Публикация" }
+        if contentType?.hasPrefix("image/") == true { return "Фото" }
+        if contentType == "audio/mp4" { return "Голосовое" }
+        if contentType?.hasPrefix("video/") == true { return "Кружочек" }
+        return "Сообщение"
+    }
 }
 
 struct RiderUnread: Decodable, Equatable {
@@ -308,16 +348,57 @@ struct RiderTopEntry: Decodable, Identifiable {
 struct RiderTopPage: Decodable {
     let leaders: [RiderTopEntry]
     let myPlace: Int?
+    let filtersVersion: Int?
 }
 
-struct RiderTopFilter: Encodable, Equatable {
+struct RiderTopSpots: Encodable, Hashable {
+    let ids: [UUID]
+    let names: [String]
+
+    init(_ spots: [RiderSpot]) {
+        ids = Set(spots.flatMap { [$0.id] + ($0.accessPoints ?? []).map(\.id) })
+            .sorted { $0.uuidString < $1.uuidString }
+        names = Set(spots.flatMap { [$0.name] + ($0.accessPoints ?? []).map(\.name) }).sorted()
+    }
+
+    func matches(_ setup: SessionSetup?) -> Bool {
+        guard let setup else { return false }
+        if let id = setup.spotID { return ids.contains(id) }
+        return names.contains { $0.caseInsensitiveCompare(setup.spot) == .orderedSame }
+    }
+}
+
+struct RiderTopFilter: Encodable, Hashable {
     let metric: String
     let spotID: UUID?
     let spot: String?
     let startAt: TimeInterval?
     let endAt: TimeInterval?
     var season: Int?
+    var followingOnly: Bool?
+    var countrySpots: RiderTopSpots?
+    var spotGroup: RiderTopSpots?
+    var kiteBrand: String?
+    var kiteModel: String?
+    var kiteSize: Double?
     let withMyPlace = true
+    let filtersVersion = 2
+
+    var needsExpandedFilters: Bool {
+        followingOnly == true || countrySpots != nil || spotGroup != nil
+            || kiteBrand != nil || kiteModel != nil || kiteSize != nil
+    }
+
+    func matches(_ setup: SessionSetup?) -> Bool {
+        guard countrySpots?.matches(setup) != false, spotGroup?.matches(setup) != false else { return false }
+        if let kiteSize, setup?.kiteAreaSquareMeters != kiteSize { return false }
+        if let kiteModel { return setup?.kite.caseInsensitiveCompare(kiteModel) == .orderedSame }
+        if let kiteBrand, let kite = setup?.kite.lowercased() {
+            let brand = kiteBrand.lowercased()
+            return kite == brand || kite.hasPrefix(brand + " ")
+        }
+        return kiteBrand == nil
+    }
 
     func contains(_ date: Date) -> Bool {
         let seconds = date.timeIntervalSince1970
@@ -1226,12 +1307,14 @@ struct RiderPostComposer: View {
     @State private var editedGear = false
     @State private var creatingGear = false
     let sessionEquipment: RiderPostEquipment?
+    private let onSaved: (() -> Void)?
 
     init(recorder: SessionRecorder, artwork: Data? = nil, caption: String = "",
          section: RiderPublicationSection = .gallery, sessionEquipment: RiderPostEquipment? = nil,
-         location: RiderPostLocation? = nil) {
+         location: RiderPostLocation? = nil, onSaved: (() -> Void)? = nil) {
         self.recorder = recorder
         self.sessionEquipment = sessionEquipment
+        self.onSaved = onSaved
         _photo = State(initialValue: artwork)
         _caption = State(initialValue: caption)
         _section = State(initialValue: section)
@@ -1388,6 +1471,7 @@ struct RiderPostComposer: View {
         guard !sending, !loading, photo != nil || !trimmed.isEmpty else { return }
         do {
             try social.save(draftPost)
+            onSaved?()
             dismiss()
         } catch {
             self.error = "Не удалось сохранить черновик на iPhone. Проверь, есть ли свободное место."
@@ -1405,11 +1489,13 @@ struct RiderPostComposer: View {
             defer { sending = false }
             do {
                 try await social.publish(post)
+                onSaved?()
                 dismiss()
             } catch RiderCommunity.Rejection.forbidden {
                 self.error = "Включи «Публичный профиль» в настройках Rider, чтобы публиковать."
             } catch {
                 if social.posts.contains(where: { $0.id == post.id }) {
+                    onSaved?()
                     self.error = "Не удалось опубликовать. Черновик сохранён во вкладке «Райдер». Попробуй снова, когда появится сеть."
                 } else {
                     self.error = "Не удалось сохранить пост на iPhone. Проверь, есть ли свободное место."
@@ -1529,6 +1615,7 @@ struct RiderFeedView: View {
 
 struct RiderFeedCard: View {
     @EnvironmentObject private var social: RiderSocialStore
+    @AppStorage("rider.accountID") private var accountID = ""
     let post: RiderPost
     let author: String
     let username: String?
@@ -1545,6 +1632,10 @@ struct RiderFeedCard: View {
     @State private var changingFollow = false
     @State private var changingRepost = false
     @State private var sharing = false
+    @State private var favoriteSaveID = UUID()
+    @State private var savingFavorite = false
+    @State private var savedFavorite = false
+    @State private var favoriteError: String?
     @State private var showingReactions = false
     @State private var showingVideo = false
     @State private var showingComments = false
@@ -1581,7 +1672,9 @@ struct RiderFeedCard: View {
         .listRowInsets(EdgeInsets(top: 5, leading: 10, bottom: 7, trailing: 10))
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
-        .sheet(isPresented: $sharing, onDismiss: openSentConversation) { shareMenu }
+        .sheet(isPresented: $sharing, onDismiss: openSentConversation) {
+            shareMenu.interactiveDismissDisabled(savingFavorite)
+        }
         .sheet(isPresented: $showingReactions) { reactionsSheet }
         .sheet(isPresented: $showingComments) { RiderCommentsView(postID: post.contentID) }
         .fullScreenCover(isPresented: $showingVideo) { RiderClipPlayer(post: post) }
@@ -1745,7 +1838,11 @@ struct RiderFeedCard: View {
             .buttonStyle(.borderless)
             .accessibilityLabel("Комментарии")
             .accessibilityValue((commentSummary?.total ?? 0).formatted())
-            Button { sharing = true } label: {
+            Button {
+                if savedFavorite { favoriteSaveID = UUID(); savedFavorite = false }
+                favoriteError = nil
+                sharing = true
+            } label: {
                 Image(systemName: "square.and.arrow.up").font(.title3).frame(width: 44, height: 44)
                     .contentShape(.interaction, Rectangle())
             }
@@ -1791,19 +1888,41 @@ struct RiderFeedCard: View {
         })
     }
 
+    private func saveFavorite(for favorites: RiderPerson) {
+        guard !savingFavorite, !savedFavorite else { return }
+        savingFavorite = true
+        favoriteError = nil
+        Task {
+            defer { savingFavorite = false }
+            do {
+                _ = try await RiderCommunity.sendMessage(to: favorites.id, id: favoriteSaveID, text: "", post: post.contentID)
+                savedFavorite = true
+            } catch {
+                favoriteError = "Не удалось сохранить в Избранное. Попробуй ещё раз."
+            }
+        }
+    }
+
     private var shareMenu: some View {
         NavigationStack {
             List {
                 if let url = post.publicURL {
-                    if onConversation != nil {
-                        NavigationLink {
-                            RiderInboxView(shared: post, onSent: { peer in
-                                pendingConversation = peer
-                                sharing = false
-                            })
-                        } label: {
-                            Label("Отправить в сообщениях", systemImage: "paperplane")
+                    if let favorites = RiderPerson.favorites(accountID: accountID) {
+                        Button { saveFavorite(for: favorites) } label: {
+                            Label(savedFavorite ? "Сохранено в Избранном" : "Сохранить в Избранное",
+                                  systemImage: savedFavorite ? "checkmark" : "bookmark.fill")
                         }
+                        .disabled(savedFavorite || savingFavorite)
+                        if savingFavorite { ProgressView() }
+                        if let favoriteError { Text(favoriteError).font(.footnote).foregroundStyle(.secondary) }
+                    }
+                    NavigationLink {
+                        RiderInboxView(shared: post, onSent: { peer in
+                            pendingConversation = onConversation == nil ? nil : peer
+                            sharing = false
+                        })
+                    } label: {
+                        Label("Отправить в сообщениях", systemImage: "paperplane")
                     }
                     if (entry != nil && entry?.mine != true) || reposted {
                         Button {
@@ -1836,7 +1955,11 @@ struct RiderFeedCard: View {
             }
             .navigationTitle("Поделиться")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { sharing = false } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { sharing = false }.disabled(savingFavorite)
+                }
+            }
         }
     }
 
@@ -2156,13 +2279,29 @@ struct RiderNotificationsView: View {
 
 struct RiderInboxView: View {
     @EnvironmentObject private var social: RiderSocialStore
+    @AppStorage("rider.accountID") private var accountID = ""
     var shared: RiderPost?
+    private var forwarding: RiderForwardSelection?
     var onSent: ((RiderPerson) -> Void)?
+
+    init(shared: RiderPost? = nil, onSent: ((RiderPerson) -> Void)? = nil) {
+        self.shared = shared
+        self.onSent = onSent
+    }
+
+    fileprivate init(forwarding: RiderForwardSelection, onSent: @escaping (RiderPerson) -> Void) {
+        self.forwarding = forwarding
+        self.onSent = onSent
+    }
     @State private var sending = false
     @State private var sendError: String?
-    @State private var deliveryIDs: [String: UUID] = [:]
+    @State private var deliveryIDs: [String: [UUID]] = [:]
     @State private var people: [RiderPerson]?
     @State private var connections: Connections?
+    @State private var deletingChat: RiderPerson?
+    @State private var confirmingChatDeletion = false
+    @State private var hidingChat = false
+    @State private var inboxRevision = 0
     @State private var composing = false
     @State private var failed = false
     @State private var search = ""
@@ -2184,7 +2323,9 @@ struct RiderInboxView: View {
         var allIDs: Set<String> { Set((following + followers).map(\.id)) }
     }
 
-    private var choosingRecipient: Bool { shared != nil || composing }
+    private var choosingRecipient: Bool { shared != nil || forwarding != nil || composing }
+    private var isSendingContent: Bool { shared != nil || forwarding != nil }
+    private var favorites: RiderPerson? { RiderPerson.favorites(accountID: accountID) }
     private var query: String { RiderSearch.query(search) }
 
     var body: some View {
@@ -2194,7 +2335,10 @@ struct RiderInboxView: View {
                                        description: Text("Личные сообщения появятся после подключения сервера Rider."))
             } else {
                 if let sendError { Text(sendError).font(.footnote).foregroundStyle(.secondary) }
-                if sending { ProgressView("Отправляем пост") }
+                if sending { ProgressView("Отправляем") }
+                if let favorites, isSendingContent || RiderSearch.matches(favorites, query: query) {
+                    Section { recipientRow(favorites) }
+                }
                 if choosingRecipient, let connections {
                     connectionSection("Подписки", people: connections.following)
                     connectionSection("Подписчики", people: connections.followers)
@@ -2203,12 +2347,21 @@ struct RiderInboxView: View {
                     }
                 } else if !choosingRecipient, let people {
                     if people.isEmpty && query.isEmpty {
-                        Text("Пока нет переписок.").foregroundStyle(.secondary)
+                        Text("Пока нет других переписок.").foregroundStyle(.secondary)
                     } else {
                         Section(query.isEmpty ? "" : "Переписки") {
                             let matches = people.filter { RiderSearch.matches($0, query: query) }
                             if matches.isEmpty { Text("Ничего не найдено").foregroundStyle(.secondary) }
-                            ForEach(matches) { recipientRow($0) }
+                            ForEach(matches) { rider in
+                                recipientRow(rider)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                        Button(role: .destructive) {
+                                            deletingChat = rider
+                                            confirmingChatDeletion = true
+                                        } label: { Label("Удалить чат", systemImage: "trash") }
+                                            .disabled(hidingChat)
+                                    }
+                            }
                         }
                     }
                 } else if failed {
@@ -2217,22 +2370,28 @@ struct RiderInboxView: View {
                     ProgressView()
                 }
                 let excluding = choosingRecipient ? (connections?.allIDs ?? []) : Set((people ?? []).map(\.id))
-                RiderGlobalSearchSection(query: query, excluding: excluding) { recipientRow($0) }
+                RiderGlobalSearchSection(query: query, excluding: excluding.union([accountID])) { recipientRow($0) }
             }
         }
         .scrollContentBackground(.hidden)
         .background(RiderTheme.canvas)
         .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Имя или @юзернейм")
-        .navigationTitle(shared != nil ? "Кому отправить" : composing ? "Новое сообщение" : "Сообщения")
+        .navigationTitle(isSendingContent ? "Кому отправить" : composing ? "Новое сообщение" : "Сообщения")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if RiderCommunity.endpoint != nil && shared == nil {
+            if RiderCommunity.endpoint != nil && !isSendingContent {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { search = ""; failed = false; composing.toggle() } label: {
                         Label(composing ? "Переписки" : "Новое сообщение", systemImage: composing ? "tray" : "square.and.pencil")
                     }
                 }
             }
+        }
+        .confirmationDialog("Удалить переписку у себя?", isPresented: $confirmingChatDeletion,
+                            titleVisibility: .visible, presenting: deletingChat) { rider in
+            Button("Удалить чат", role: .destructive) { Task { await hideChat(rider) } }
+        } message: { rider in
+            Text("Переписка с \(rider.name) исчезнет из твоего списка. Новое сообщение снова откроет чат.")
         }
         .task(id: choosingRecipient) { await load() }
         .onChange(of: social.unread.threads) { _, _ in if !choosingRecipient { Task { await load() } } }
@@ -2250,8 +2409,8 @@ struct RiderInboxView: View {
     }
 
     @ViewBuilder private func recipientRow(_ rider: RiderPerson) -> some View {
-        if let shared {
-            Button { send(shared, to: rider) } label: { personRow(rider) }
+        if isSendingContent {
+            Button { send(to: rider) } label: { personRow(rider) }
                 .buttonStyle(.plain).disabled(sending)
         } else {
             NavigationLink { RiderThreadView(peer: rider) } label: { personRow(rider) }
@@ -2260,8 +2419,20 @@ struct RiderInboxView: View {
 
     private func personRow(_ rider: RiderPerson) -> some View {
         HStack {
-            RiderPostHeader(author: rider.name, username: rider.username, avatar: rider.avatar, premium: rider.premium)
-            if !choosingRecipient, let count = social.unread.threads[rider.id], count > 0 {
+            if rider.id == accountID {
+                Image(systemName: "bookmark.fill")
+                    .foregroundStyle(RiderTheme.accent).frame(width: 38, height: 38)
+                    .background(RiderTheme.accent.opacity(0.13), in: Circle())
+                Text("Избранное").font(.subheadline.weight(.semibold))
+                Spacer()
+                if !choosingRecipient {
+                    Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary)
+                        .accessibilityLabel("Закреплено")
+                }
+            } else {
+                RiderPostHeader(author: rider.name, username: rider.username, avatar: rider.avatar, premium: rider.premium)
+            }
+            if rider.id != accountID, !choosingRecipient, let count = social.unread.threads[rider.id], count > 0 {
                 Text(count.formatted()).font(.caption.bold()).foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 4).background(.red, in: Capsule())
                     .accessibilityLabel("\(count) непрочитанных")
@@ -2269,28 +2440,50 @@ struct RiderInboxView: View {
         }.padding(.vertical, 4).contentShape(Rectangle())
     }
 
-    private func send(_ post: RiderPost, to rider: RiderPerson) {
+    private func send(to rider: RiderPerson) {
         guard !sending else { return }
         sending = true
         sendError = nil
-        let id = deliveryIDs[rider.id, default: UUID()]
-        deliveryIDs[rider.id] = id
+        let ids = deliveryIDs[rider.id] ?? (0..<(forwarding?.messages.count ?? 1)).map { _ in UUID() }
+        deliveryIDs[rider.id] = ids
         Task {
             defer { sending = false }
             do {
-                _ = try await RiderCommunity.sendMessage(to: rider.id, id: id, text: "", post: post.contentID)
+                if let forwarding {
+                    for (source, id) in zip(forwarding.messages, ids) {
+                        try await RiderCommunity.forwardMessage(source, from: forwarding.peer, to: rider.id, id: id)
+                    }
+                } else if let shared, let id = ids.first {
+                    _ = try await RiderCommunity.sendMessage(to: rider.id, id: id, text: "", post: shared.contentID)
+                }
                 onSent?(rider)
             } catch RiderCommunity.Rejection.forbidden {
-                sendError = "Включи публичный профиль во вкладке «Райдер», чтобы отправить пост."
+                sendError = "Включи публичный профиль во вкладке «Райдер», чтобы отправить сообщение."
             } catch {
-                sendError = "Не удалось отправить пост. Попробуй ещё раз."
+                sendError = "Не удалось отправить. Попробуй ещё раз."
             }
+        }
+    }
+
+    @MainActor private func hideChat(_ rider: RiderPerson) async {
+        guard !hidingChat, rider.id != accountID else { return }
+        hidingChat = true
+        inboxRevision += 1
+        sendError = nil
+        defer { hidingChat = false }
+        do {
+            let unread: RiderUnread = try await RiderCommunity.decode("messages/\(rider.id)", method: "DELETE")
+            people?.removeAll { $0.id == rider.id }
+            social.acceptUnread(unread)
+        } catch {
+            sendError = "Не удалось удалить чат. Попробуй ещё раз."
         }
     }
 
     @MainActor private func load() async {
         guard RiderCommunity.endpoint != nil else { return }
         let choosing = choosingRecipient
+        let revision = inboxRevision
         do {
             if choosing {
                 async let following: [RiderPerson] = RiderCommunity.decode("riders/me/following")
@@ -2298,11 +2491,13 @@ struct RiderInboxView: View {
                 async let others = (try? RiderCommunity.recipients()) ?? []
                 let (followed, audience, directory) = try await (following, followers, others)
                 guard !Task.isCancelled, choosingRecipient else { return }
-                connections = Connections(following: followed, followers: audience, others: directory)
+                connections = Connections(following: followed.filter { $0.id != accountID },
+                                          followers: audience.filter { $0.id != accountID },
+                                          others: directory.filter { $0.id != accountID })
             } else {
                 let result = try await RiderCommunity.conversations()
-                guard !Task.isCancelled, !choosingRecipient else { return }
-                people = result
+                guard !Task.isCancelled, !choosingRecipient, !hidingChat, revision == inboxRevision else { return }
+                people = result.filter { $0.id != accountID }
             }
             failed = false
         } catch {
@@ -2314,14 +2509,27 @@ struct RiderInboxView: View {
 struct RiderThreadView: View {
     @EnvironmentObject private var social: RiderSocialStore
     @Environment(\.scenePhase) private var phase
+    @AppStorage("rider.accountID") private var accountID = ""
     let peer: RiderPerson
     @StateObject private var playback = RiderChatPlayer()
     @StateObject private var recorder = RiderChatRecorder()
     private var chatStyle = RiderChatStyle()
     @State private var conversation: RiderPerson?
     @State private var messages: [RiderMessage]?
+    @State private var olderFavorites: [RiderMessage] = []
+    @State private var loadingFavoritesHistory = false
+    @State private var favoritesHistoryEnded = false
+    @State private var historyCursor: RiderMessage?
     @State private var messageRevision = 0
     @State private var reactionTarget: RiderMessage?
+    @State private var forwarding: RiderForwardSelection?
+    @State private var selected: Set<UUID> = []
+    @State private var selecting = false
+    @State private var deleting: [RiderMessage] = []
+    @State private var confirmingDelete = false
+    @State private var replyingTo: RiderMessage?
+    @State private var scrollToMessage: UUID?
+    @State private var focusReplyAfterSheet = false
     @State private var savingReaction = false
     @State private var reactionNotice: String?
     @State private var visible = false
@@ -2343,6 +2551,21 @@ struct RiderThreadView: View {
         let id: UUID
         let text: String
         let attachment: RiderChatUpload
+        let replyTo: UUID?
+    }
+
+    private var isFavorites: Bool { peer.id == accountID }
+
+    private var visibleMessages: [RiderMessage] {
+        let recent = messages ?? []
+        let recentIDs = Set(recent.map(\.id))
+        return (recent + olderFavorites.filter { !recentIDs.contains($0.id) }).sorted {
+            $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt < $1.createdAt
+        }
+    }
+
+    private var canLoadEarlierFavorites: Bool {
+        isFavorites && !favoritesHistoryEnded && (messages?.count ?? 0) >= 100
     }
 
     private var pendingFile: URL? {
@@ -2359,8 +2582,21 @@ struct RiderThreadView: View {
     var body: some View {
         VStack(spacing: 0) {
             RiderChatPlayerBar(playback: playback)
+            if let pinned = messages?.first(where: { $0.pinned == true }) {
+                Button { scrollToMessage = pinned.id } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "pin.fill").foregroundStyle(RiderTheme.accent)
+                        Text(pinned.preview).lineLimit(1)
+                        Spacer()
+                    }
+                    .font(.subheadline).frame(minHeight: 44).padding(.horizontal, 14)
+                    .background(.bar)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Закреплено. " + pinned.preview)
+            }
             chatViewport
-            composer
+            if selecting { selectionBar } else { composer }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .images)
@@ -2379,7 +2615,10 @@ struct RiderThreadView: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                NavigationLink { RiderPublicProfileView(id: peer.id) } label: {
+                if isFavorites {
+                    Label("Избранное", systemImage: "bookmark.fill").font(.subheadline.bold())
+                } else {
+                    NavigationLink { RiderPublicProfileView(id: peer.id) } label: {
                     HStack(spacing: 7) {
                         RiderAvatar(photo: peer.avatar ?? Data(), size: 30).accessibilityHidden(true)
                         RiderName(peer.handle, premium: peer.premium)
@@ -2387,7 +2626,8 @@ struct RiderThreadView: View {
                     }
                     .frame(minHeight: 44)
                     .contentShape(.interaction, Rectangle())
-                }.buttonStyle(.plain)
+                    }.buttonStyle(.plain)
+                }
             }
         }
         .navigationDestination(item: $conversation) { RiderThreadView(peer: $0) }
@@ -2400,20 +2640,26 @@ struct RiderThreadView: View {
         } message: {
             Text("Если сервер успел принять сообщение, оно останется в переписке.")
         }
-        .sheet(item: $reactionTarget) { message in
-            let selected = messages?.first(where: { $0.id == message.id })?.reactions?.first(where: \.mine)?.emoji
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Реакция на сообщение").font(.subheadline.weight(.semibold))
-                RiderQuickEmojiStrip(selected: selected) { emoji in
-                    reactionTarget = nil
-                    changeReaction(on: message.id, to: selected == emoji ? nil : emoji)
-                }
-            }
-            .padding(16)
-            .presentationDetents([.height(118)])
-            .presentationDragIndicator(.visible)
+        .sheet(item: $reactionTarget, onDismiss: {
+            if focusReplyAfterSheet { composingText = true; focusReplyAfterSheet = false }
+        }) { message in
+            messageMenu(message)
         }
-        .alert("Реакции", isPresented: Binding(
+        .sheet(item: $forwarding) { selection in
+            NavigationStack {
+                RiderInboxView(forwarding: selection, onSent: { _ in
+                    forwarding = nil
+                    clearSelection()
+                })
+            }
+        }
+        .confirmationDialog("Удалить выбранные сообщения?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Удалить у меня", role: .destructive) { remove(deleting, forEveryone: false) }
+            if deleting.allSatisfy(\.mine) && !isFavorites {
+                Button("Удалить у всех", role: .destructive) { remove(deleting, forEveryone: true) }
+            }
+        }
+        .alert("Сообщения", isPresented: Binding(
             get: { reactionNotice != nil }, set: { if !$0 { reactionNotice = nil } }
         )) {
             Button("OK", role: .cancel) {}
@@ -2444,8 +2690,8 @@ struct RiderThreadView: View {
     private var chatViewport: some View {
         GeometryReader { viewport in
             ZStack {
-                if let messages {
-                    messageHistory(messages)
+                if messages != nil {
+                    messageHistory(visibleMessages)
                 } else {
                     ScrollView {
                         if error == nil {
@@ -2479,8 +2725,20 @@ struct RiderThreadView: View {
                                 .scaleEffect(x: 1, y: -1)
                         }
                         ForEach(messages.reversed()) { message in
-                            bubble(message)
+                            messageRow(message)
                                 .scaleEffect(x: 1, y: -1)
+                                .id(message.id)
+                        }
+                        if canLoadEarlierFavorites {
+                            Button {
+                                Task { await loadEarlierFavorites() }
+                            } label: {
+                                if loadingFavoritesHistory { ProgressView() }
+                                else { Label("Более ранние сообщения", systemImage: "clock.arrow.circlepath") }
+                            }
+                            .font(.footnote).buttonStyle(.bordered)
+                            .scaleEffect(x: 1, y: -1)
+                            .disabled(loadingFavoritesHistory || savingReaction || sending)
                         }
                     }
                     .padding(14)
@@ -2494,6 +2752,12 @@ struct RiderThreadView: View {
             }
             .onChange(of: sendingAt != nil) { _, sending in
                 if sending { scroll.scrollTo("threadLatest", anchor: .top) }
+            }
+            .onChange(of: scrollToMessage) { _, id in
+                if let id {
+                    withAnimation { scroll.scrollTo(id, anchor: .center) }
+                    scrollToMessage = nil
+                }
             }
             .refreshable { await load() }
         }
@@ -2516,6 +2780,17 @@ struct RiderThreadView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 7) {
             if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
+            if let replyingTo {
+                HStack {
+                    quoteLabel(replyingTo.mine ? "Ты" : peer.name, text: replyingTo.preview)
+                    Button {
+                        self.replyingTo = nil
+                        draftID = UUID()
+                    } label: { Image(systemName: "xmark.circle").frame(width: 44, height: 44) }
+                        .accessibilityLabel("Отменить ответ")
+                        .disabled(pending != nil || sending)
+                }
+            }
             if pending != nil && !sending {
                 HStack {
                     Button("Повторить отправку", action: send)
@@ -2623,8 +2898,37 @@ struct RiderThreadView: View {
         }
     }
 
+    @ViewBuilder private func messageRow(_ message: RiderMessage) -> some View {
+        if selecting {
+            Button { toggleSelection(message.id) } label: {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: selected.contains(message.id) ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(RiderTheme.accent)
+                    bubble(message).allowsHitTesting(false)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected.contains(message.id) ? .isSelected : [])
+        } else {
+            bubble(message)
+        }
+    }
+
     private func bubble(_ message: RiderMessage) -> some View {
         VStack(alignment: .leading, spacing: 5) {
+            if message.forwarded == true {
+                Label("Пересланное", systemImage: "arrowshape.turn.up.right")
+                    .font(.caption).foregroundStyle(RiderTheme.accent)
+            }
+            if let reply = message.reply {
+                Button {
+                    if visibleMessages.contains(where: { $0.id == reply.id }) { scrollToMessage = reply.id }
+                } label: {
+                    quoteLabel(reply.available ? (reply.mine ? "Ты" : peer.name) : "Ответ", text: reply.preview)
+                }
+                .buttonStyle(.plain)
+                .disabled(!reply.available)
+            }
             if let entry = message.sharedPost {
                 RiderFeedCard(post: entry.post, author: entry.author, username: entry.username, avatar: entry.avatar,
                               entry: entry, onConversation: { conversation = $0 })
@@ -2640,7 +2944,7 @@ struct RiderThreadView: View {
             if !message.text.isEmpty { RiderLinkedText(text: message.text, linkTint: chatStyle.linkColor) }
             HStack(spacing: 4) {
                 RiderPostDate(date: Date(timeIntervalSince1970: message.createdAt))
-                if message.mine { receipt(delivered: message.delivered == true, read: message.read == true) }
+                if message.mine && !isFavorites { receipt(delivered: message.delivered == true, read: message.read == true) }
             }
             if let reactions = message.reactions, !reactions.isEmpty {
                 HStack(spacing: 5) {
@@ -2664,18 +2968,189 @@ struct RiderThreadView: View {
         .background { chatStyle.bubble(mine: message.mine) }
         .contentShape(Rectangle())
         .onLongPressGesture { showReactions(for: message) }
-        .accessibilityAction(named: Text("Выбрать реакцию")) { showReactions(for: message) }
+        .accessibilityAction(named: Text("Действия с сообщением")) { showReactions(for: message) }
         .frame(maxWidth: .infinity, alignment: message.mine ? .trailing : .leading)
     }
 
     private func showReactions(for message: RiderMessage) {
-        guard !savingReaction, !sending, recorder.beganAt == nil else { return }
+        guard !selecting, !savingReaction, !sending, recorder.beganAt == nil else { return }
         guard message.reactions != nil else {
             reactionNotice = "Для реакций нужно обновить сервер Rider."
             return
         }
         composingText = false
         reactionTarget = message
+    }
+
+    private func quoteLabel(_ author: String, text: String) -> some View {
+        HStack(spacing: 7) {
+            Capsule().fill(RiderTheme.accent).frame(width: 3)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(author).font(.caption.weight(.semibold)).foregroundStyle(RiderTheme.accent)
+                Text(text).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(7)
+        .frame(minHeight: 38)
+        .background(RiderTheme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func messageMenu(_ message: RiderMessage) -> some View {
+        let current = visibleMessages.first { $0.id == message.id } ?? message
+        let reaction = current.reactions?.first(where: \.mine)?.emoji
+        return NavigationStack {
+            List {
+                Section {
+                    quoteLabel(message.mine ? "Ты" : peer.name, text: message.preview)
+                    HStack(spacing: 4) {
+                        RiderQuickEmojiStrip(selected: reaction) { pickReaction($0, current: reaction, message: message.id) }
+                        if message.actionsAvailable == true {
+                            NavigationLink {
+                                RiderReactionEmojiPicker { pickReaction($0, current: reaction, message: message.id) }
+                            } label: { Image(systemName: "face.smiling").font(.title3) }
+                                .accessibilityLabel("Все эмодзи")
+                        }
+                    }
+                }
+                Section {
+                    if message.actionsAvailable == true {
+                        Button {
+                            replyingTo = message
+                            draftID = UUID()
+                            focusReplyAfterSheet = true
+                            reactionTarget = nil
+                        } label: { Label("Ответить", systemImage: "arrowshape.turn.up.left") }
+                            .disabled(pending != nil)
+                    }
+                    if !message.text.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = message.text
+                            reactionTarget = nil
+                        } label: { Label("Скопировать", systemImage: "doc.on.doc") }
+                    }
+                    if message.actionsAvailable == true {
+                        Button {
+                            reactionTarget = nil
+                            updateThread { try await RiderCommunity.pinMessage(message.id, with: peer.id, pinned: current.pinned != true) }
+                        } label: {
+                            Label(current.pinned == true ? "Открепить" : "Закрепить", systemImage: "pin")
+                        }
+                        NavigationLink {
+                            RiderInboxView(forwarding: RiderForwardSelection(peer: peer.id, messages: [message.id]),
+                                           onSent: { _ in reactionTarget = nil })
+                        } label: { Label("Переслать", systemImage: "arrowshape.turn.up.right") }
+                        NavigationLink {
+                            List {
+                                Button("Удалить у меня", role: .destructive) {
+                                    reactionTarget = nil
+                                    remove([message], forEveryone: false)
+                                }
+                                if message.mine && !isFavorites {
+                                    Button("Удалить у всех", role: .destructive) {
+                                        reactionTarget = nil
+                                        remove([message], forEveryone: true)
+                                    }
+                                }
+                            }
+                            .navigationTitle("Удалить сообщение")
+                            .navigationBarTitleDisplayMode(.inline)
+                        } label: { Label("Удалить", systemImage: "trash").foregroundStyle(.red) }
+                    }
+                }
+                if message.actionsAvailable == true {
+                    Section {
+                        Button {
+                            selected = [message.id]
+                            selecting = true
+                            reactionTarget = nil
+                        } label: { Label("Выбрать", systemImage: "checkmark.circle") }
+                    }
+                }
+            }
+            .navigationTitle("Действия")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { reactionTarget = nil } } }
+        }
+        .presentationDragIndicator(.visible)
+    }
+
+    private func pickReaction(_ emoji: String, current: String?, message: UUID) {
+        reactionTarget = nil
+        changeReaction(on: message, to: current == emoji ? nil : emoji)
+    }
+
+    private var selectionBar: some View {
+        HStack {
+            Button("Отмена", action: clearSelection)
+            Spacer()
+            Text(selected.count.formatted()).monospacedDigit()
+            Button {
+                forwarding = RiderForwardSelection(peer: peer.id, messages: selectedMessages.map(\.id))
+            } label: { Image(systemName: "arrowshape.turn.up.right").frame(width: 44, height: 44) }
+                .accessibilityLabel("Переслать выбранные")
+                .disabled(selectedMessages.isEmpty)
+            Button(role: .destructive) {
+                deleting = selectedMessages
+                confirmingDelete = true
+            } label: { Image(systemName: "trash").frame(width: 44, height: 44) }
+                .accessibilityLabel("Удалить выбранные")
+                .disabled(selectedMessages.isEmpty)
+        }
+        .padding(.horizontal, 12).background(.bar)
+        .disabled(savingReaction)
+    }
+
+    private var selectedMessages: [RiderMessage] {
+        visibleMessages.filter { selected.contains($0.id) }
+    }
+
+    private func toggleSelection(_ id: UUID) {
+        if selected.remove(id) == nil { selected.insert(id) }
+        if selected.isEmpty { clearSelection() }
+    }
+
+    private func clearSelection() {
+        selected = []
+        selecting = false
+    }
+
+    private func remove(_ targets: [RiderMessage], forEveryone: Bool) {
+        guard !targets.isEmpty else { return }
+        playback.close()
+        updateThread {
+            var latest = messages ?? []
+            for target in targets {
+                do {
+                    latest = try await RiderCommunity.removeMessage(target.id, with: peer.id, forEveryone: forEveryone)
+                } catch RiderCommunity.Rejection.notFound {
+                    latest.removeAll { $0.id == target.id }
+                }
+                messages = latest
+                olderFavorites.removeAll { $0.id == target.id }
+            }
+            clearSelection()
+            await social.refreshUnread()
+            return latest
+        }
+    }
+
+    private func updateThread(_ update: @escaping @MainActor () async throws -> [RiderMessage]) {
+        guard !savingReaction, !sending else { return }
+        savingReaction = true
+        messageRevision += 1
+        Task { @MainActor in
+            defer {
+                messageRevision += 1
+                savingReaction = false
+            }
+            do {
+                messages = try await update()
+                for index in olderFavorites.indices { olderFavorites[index].pinned = false }
+            } catch {
+                reactionNotice = "Не удалось выполнить действие. Проверь подключение к Rider."
+            }
+        }
     }
 
     private func changeReaction(on id: UUID, to emoji: String?) {
@@ -2690,6 +3165,7 @@ struct RiderThreadView: View {
             do {
                 let reactions = try await RiderCommunity.setMessageReaction(emoji, for: id, with: peer.id)
                 if let index = messages?.firstIndex(where: { $0.id == id }) { messages?[index].reactions = reactions }
+                if let index = olderFavorites.firstIndex(where: { $0.id == id }) { olderFavorites[index].reactions = reactions }
             } catch {
                 if visible { reactionNotice = "Не удалось изменить реакцию. Проверь подключение к Rider." }
             }
@@ -2713,6 +3189,10 @@ struct RiderThreadView: View {
             let result = try await RiderCommunity.messages(with: peer.id)
             guard !Task.isCancelled, !sending, revision == messageRevision, visible else { return }
             messages = result
+            if selecting {
+                selected.formIntersection(visibleMessages.map(\.id))
+                if selected.isEmpty { clearSelection() }
+            }
             error = nil
             if let pending, result.contains(where: { $0.mine && $0.id == pending.id }) {
                 discardPending()
@@ -2727,10 +3207,29 @@ struct RiderThreadView: View {
         }
     }
 
+    @MainActor private func loadEarlierFavorites() async {
+        guard canLoadEarlierFavorites, !loadingFavoritesHistory,
+              let cursor = historyCursor ?? messages?.first(where: { $0.pinned != true }) else { return }
+        loadingFavoritesHistory = true
+        let revision = messageRevision
+        defer { loadingFavoritesHistory = false }
+        do {
+            let page = try await RiderCommunity.earlierFavorites(before: cursor, account: peer.id)
+            guard !Task.isCancelled, revision == messageRevision, visible else { return }
+            favoritesHistoryEnded = page.count < 100
+            historyCursor = page.first
+            let seen = Set(olderFavorites.map(\.id))
+            olderFavorites.insert(contentsOf: page.filter { !seen.contains($0.id) }, at: 0)
+        } catch {
+            if visible { reactionNotice = "Не удалось загрузить сохранённые сообщения. Попробуй ещё раз." }
+        }
+    }
+
     private func send() {
         let body = pending?.text ?? text
         let upload = pending?.attachment ?? attachment
         let id = pending?.id ?? draftID
+        let replyID = pending == nil ? replyingTo?.id : pending?.replyTo
         guard !sending, !savingReaction, !preparingAttachment, !body.isEmpty || upload != nil else { return }
         let file = pendingFile
         if let upload, pending == nil {
@@ -2742,7 +3241,7 @@ struct RiderThreadView: View {
                 restorePending()
                 return
             }
-            let queued = PendingMessage(id: id, text: body, attachment: upload)
+            let queued = PendingMessage(id: id, text: body, attachment: upload, replyTo: replyID)
             do {
                 try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try JSONEncoder().encode(queued).write(to: file, options: [.atomic, .completeFileProtection])
@@ -2760,7 +3259,7 @@ struct RiderThreadView: View {
             defer { sending = false; sendingAt = nil }
             do {
                 let result = try await RiderCommunity.sendMessage(to: peer.id, id: id, text: body,
-                                                                  post: nil, attachment: upload)
+                                                                  post: nil, attachment: upload, replyTo: replyID)
                 if let upload, let circle = result.first(where: { $0.id == id && $0.mine })?.attachment,
                    circle.isCircle, circle.filename == upload.filename, circle.size == upload.data.count,
                    let file = try? RiderChatFile(message: id, filename: circle.filename) {
@@ -2776,6 +3275,7 @@ struct RiderThreadView: View {
                 draftID = UUID()
                 draft = ""
                 attachment = nil
+                replyingTo = nil
                 composingText = false
             } catch RiderCommunity.Rejection.forbidden {
                 error = "Сначала опубликуй профиль во вкладке «Райдер»."
@@ -2811,6 +3311,7 @@ struct RiderThreadView: View {
             pending = nil
             draft = ""
             attachment = nil
+            replyingTo = nil
             draftID = UUID()
             error = nil
         } catch {
@@ -2959,6 +3460,265 @@ private struct RiderChatFile: Transferable {
     }
 }
 
+private struct RiderReactionEmojiPicker: View {
+    let pick: (String) -> Void
+    @State private var input = ""
+    private let choices = ["👍", "🔥", "🤙", "🙌", "😎", "😍", "🤣", "👏", "💯", "🤝", "🥰", "😆",
+                           "🫶", "💪", "🤔", "👀", "🤯", "🫡", "🤩", "😬", "🤦", "🙏", "💙", "🖤",
+                           "☀️", "🌊", "🏄", "🪁", "🏆", "🚀", "⚡️", "💨", "✨", "💥", "🤘", "🕊️"]
+
+    private var custom: String? {
+        let emoji = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard emoji.count == 1 else { return nil }
+        let scalars = emoji.unicodeScalars
+        return scalars.contains(where: { $0.properties.isEmojiPresentation }) ||
+            scalars.contains(where: { $0.value == 0xfe0f || $0.value == 0x20e3 }) ? emoji : nil
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 44))]) {
+                    ForEach(choices, id: \.self) { emoji in
+                        Button { pick(emoji) } label: { Text(emoji).font(.title2).frame(width: 44, height: 44) }
+                            .buttonStyle(.plain)
+                    }
+                }
+                Text("Выбери любой эмодзи на клавиатуре iPhone.").font(.footnote).foregroundStyle(.secondary)
+                HStack {
+                    TextField("Эмодзи", text: $input).textFieldStyle(.roundedBorder)
+                    Button("Поставить") { if let custom { pick(custom) } }
+                        .disabled(custom == nil)
+                }
+            }
+            .padding(16)
+        }
+        .navigationTitle("Реакции")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct RiderTopOptions: Equatable {
+    var followingOnly = false
+    var country: String?
+    var spot: UUID?
+    var brand: String?
+    var model: String?
+    var area: Double?
+
+    func activeCount(for metric: RiderTopMetric) -> Int {
+        let social = followingOnly ? 1 : 0
+        guard metric != .rank else { return social }
+        return social + [country != nil, spot != nil, brand != nil || model != nil, area != nil].filter { $0 }.count
+    }
+}
+
+private struct RiderTopFiltersSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let metric: RiderTopMetric
+    let spots: [RiderSpot]
+    let apply: (RiderTopOptions) -> Void
+    @State private var draft: RiderTopOptions
+    @State private var choosingSpot = false
+    @State private var choosingCountry = false
+    @State private var choosingKite = false
+
+    init(metric: RiderTopMetric, spots: [RiderSpot], current: RiderTopOptions, apply: @escaping (RiderTopOptions) -> Void) {
+        self.metric = metric
+        self.spots = spots
+        self.apply = apply
+        _draft = State(initialValue: current)
+    }
+
+    private var countrySpots: [RiderSpot] {
+        draft.country.map { code in spots.filter { $0.catalogueCountry == code } } ?? spots
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("Только мои подписки", isOn: $draft.followingOnly)
+                }
+                if metric != .rank {
+                    Section("Где катались") {
+                        Button { choosingCountry = true } label: {
+                            LabeledContent("Страна", value: draft.country.map(RiderSpot.countryName) ?? "Все страны")
+                        }
+                        Button { choosingSpot = true } label: {
+                            LabeledContent("Спот", value: spots.first { $0.id == draft.spot }?.name ?? "Все споты")
+                        }
+                    }
+                    Section("Снаряжение") {
+                        Button { choosingKite = true } label: {
+                            LabeledContent("Кайт", value: draft.model ?? draft.brand ?? "Любой")
+                        }
+                        Picker("Размер кайта", selection: $draft.area) {
+                            Text("Любой").tag(nil as Double?)
+                            ForEach(SessionSetup.kiteAreas, id: \.self) { area in
+                                Text(SessionSetup.kiteAreaTitle(area)).tag(Optional(area))
+                            }
+                        }
+                        .pickerStyle(.navigationLink)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(RiderTheme.canvas)
+            .navigationTitle("Фильтры")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
+            .safeAreaInset(edge: .bottom) {
+                ViewThatFits(in: .horizontal) {
+                    HStack { resetButton; applyButton }
+                    VStack { resetButton; applyButton }
+                }
+                .padding(14)
+                .background(.bar)
+            }
+            .navigationDestination(isPresented: $choosingCountry) {
+                RiderTopCountryChoice(catalogue: RiderSpotCatalogue(spots)) { code in
+                    draft.country = code
+                    if let code, !spots.contains(where: { $0.id == draft.spot && $0.catalogueCountry == code }) {
+                        draft.spot = nil
+                    }
+                    choosingCountry = false
+                }
+            }
+            .navigationDestination(isPresented: $choosingSpot) {
+                RiderSpotSelection(spots: countrySpots, selectedID: draft.spot, resetTitle: "Все споты",
+                                   reset: { draft.spot = nil; choosingSpot = false }) { spot in
+                    draft.spot = spot.id
+                    choosingSpot = false
+                }
+            }
+            .navigationDestination(isPresented: $choosingKite) {
+                RiderTopKiteChoice { brand, model in
+                    draft.brand = brand
+                    draft.model = model
+                    choosingKite = false
+                }
+            }
+        }
+        .tint(RiderTheme.accent)
+    }
+
+    private var resetButton: some View {
+        Button("Сбросить") {
+            if metric == .rank { draft.followingOnly = false } else { draft = RiderTopOptions() }
+            apply(draft)
+            dismiss()
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private var applyButton: some View {
+        Button {
+            apply(draft)
+            dismiss()
+        } label: {
+            Text("Применить").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+    }
+}
+
+private struct RiderTopCountryChoice: View {
+    let catalogue: RiderSpotCatalogue
+    let choose: (String?) -> Void
+    @State private var search = ""
+
+    var body: some View {
+        List {
+            if search.isEmpty { Button("Все страны") { choose(nil) } }
+            countries("Споты СНГ", catalogue.regionalCountries)
+            countries("Зарубежные споты", catalogue.internationalCountries)
+        }
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Найти страну")
+        .navigationTitle("Страна")
+    }
+
+    @ViewBuilder private func countries(_ title: String, _ countries: [RiderSpotCatalogue.Country]) -> some View {
+        let matches = countries.filter { search.isEmpty || $0.name.localizedStandardContains(search) }
+        if !matches.isEmpty {
+            Section(title) {
+                ForEach(matches) { country in Button(country.name) { choose(country.id) } }
+            }
+        }
+    }
+}
+
+private struct RiderTopKiteChoice: View {
+    let choose: (String?, String?) -> Void
+    @State private var search = ""
+    @State private var manual = ""
+
+    var body: some View {
+        List {
+            let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            if query.isEmpty { Button("Любой кайт") { choose(nil, nil) } }
+            let models = KiteCatalog.models(matching: query)
+            if !models.isEmpty {
+                Section("Модели") {
+                    ForEach(models) { model in Button(model.title) { choose(model.brand, model.title) } }
+                }
+            }
+            let brands = KiteCatalog.brands.filter { $0.matches(query) }
+            if !brands.isEmpty {
+                Section("Бренды") {
+                    ForEach(brands) { brand in
+                        NavigationLink(brand.name) {
+                            List {
+                                Button("Все модели") { choose(brand.name, nil) }
+                                ForEach(brand.models, id: \.self) { model in
+                                    Button(model) { choose(brand.name, "\(brand.name) \(model)") }
+                                }
+                            }
+                            .navigationTitle(brand.name)
+                        }
+                    }
+                }
+            } else if !query.isEmpty && models.isEmpty {
+                Text("Бренды и модели не найдены").foregroundStyle(.secondary)
+            }
+            Section("Своя модель") {
+                TextField("Бренд и модель", text: $manual)
+                Button("Выбрать модель") { choose(nil, String(manual.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))) }
+                    .disabled(manual.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Бренд или модель")
+        .navigationTitle("Кайт")
+    }
+}
+
+private struct RiderTopDaySheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var day: Date
+    let apply: (Date) -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                DatePicker("День", selection: $day, in: ...Date(), displayedComponents: .date)
+                    .datePickerStyle(.graphical)
+                    .labelsHidden()
+                    .padding()
+            }
+            .background(RiderTheme.canvas)
+            .navigationTitle("Выбрать день")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Применить") { apply(day); dismiss() }
+                }
+            }
+        }
+        .tint(RiderTheme.accent)
+    }
+}
+
 struct RiderTopsView: View {
     @EnvironmentObject private var social: RiderSocialStore
     @Environment(\.dynamicTypeSize) private var textSize
@@ -2968,11 +3728,43 @@ struct RiderTopsView: View {
     @AppStorage("rider.profilePhoto") private var photo = Data()
     @State private var score = RiderTopMetric.height
     @State private var period = RiderTopPeriod.all
-    @State private var spotID: UUID?
-    @State private var choosingSpot = false
-    @State private var remote: RiderTopPage?
-    @State private var failed = false
-    @State private var loadedFilter: RiderTopFilter?
+    @State private var day = Date()
+    @State private var choosingDay = false
+    @State private var options = RiderTopOptions()
+    @State private var choosingFilters = false
+    @State private var cached: [CachedRanking] = []
+    @State private var requests: [RiderTopFilter: Task<Void, Never>] = [:]
+
+    private enum RankingResult {
+        case page(RiderTopPage, refreshFailed: Bool)
+        case requiresUpdate
+        case unavailable
+
+        var loadedPage: RiderTopPage? {
+            if case let .page(page, _) = self { return page }
+            return nil
+        }
+
+        var refreshFailed: Bool {
+            if case let .page(_, failed) = self { return failed }
+            return false
+        }
+
+        var failedToLoad: Bool {
+            if case .unavailable = self { return true }
+            return false
+        }
+
+        var needsUpgrade: Bool {
+            if case .requiresUpdate = self { return true }
+            return false
+        }
+    }
+
+    private struct CachedRanking {
+        let filter: RiderTopFilter
+        let result: RankingResult
+    }
 
     private struct RequestKey: Equatable {
         let filter: RiderTopFilter
@@ -2987,16 +3779,13 @@ struct RiderTopsView: View {
 
     private func ranking(at now: Date) -> some View {
         let progress = social.progress(recorder.history, at: now)
-        let spot = score == .rank ? nil : recorder.spots.first { $0.id == spotID }
-        let interval = score == .rank ? nil : period.interval(at: now)
-        let filter = RiderTopFilter(metric: score.rawValue, spotID: spot?.id, spot: spot?.name,
-                                    startAt: interval?.start.timeIntervalSince1970,
-                                    endAt: interval?.end.timeIntervalSince1970,
-                                    season: score == .rank ? progress.year : nil)
-        let isLocal = RiderCommunity.endpoint == nil || (failed && loadedFilter == filter)
-        let entries = isLocal ? localRows(spot: spot, filter: filter, progress: progress) : (loadedFilter == filter ? remote?.leaders : nil)
+        let filter = requestFilter(at: now, season: progress.year)
+        let result = cached.first { $0.filter == filter }?.result
+        let remote = result?.loadedPage
+        let isLocal = RiderCommunity.endpoint == nil || result?.failedToLoad == true
+        let entries = isLocal ? localRows(filter: filter, progress: progress) : remote?.leaders
         return List {
-            filters(spot: spot)
+            filters
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10))
             if let entries {
@@ -3006,8 +3795,14 @@ struct RiderTopsView: View {
                              ? "Общий рейтинг появится после подключения сервера Rider."
                              : "Общий рейтинг недоступен. Показан личный результат.")
                             .font(.footnote).foregroundStyle(.secondary)
+                    } else if result?.refreshFailed == true {
+                        Text("Не удалось обновить. Показан последний загруженный рейтинг.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if entries.isEmpty {
+                    if filter.followingOnly == true && isLocal {
+                        Text("Для фильтра по подпискам нужно подключение к серверу Rider.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else if entries.isEmpty {
                         Text(score == .rank ? "В этом сезоне пока нет участников." : "В этом диапазоне пока нет рекордов.")
                             .foregroundStyle(.secondary)
                     }
@@ -3029,28 +3824,56 @@ struct RiderTopsView: View {
                         }
                     }
                 }
+            } else if result?.needsUpgrade == true {
+                Text("Для этих фильтров требуется обновление сервера Rider.").foregroundStyle(.secondary)
             } else {
                 ProgressView("Загружаем рейтинг")
             }
         }
         .toolbar(.hidden, for: .navigationBar)
         .scrollContentBackground(.hidden).background(RiderTheme.canvas)
-        .sheet(isPresented: $choosingSpot) {
-            RiderSpotFilterSheet(spots: recorder.spots, selection: $spotID)
+        .sheet(isPresented: $choosingFilters) {
+            RiderTopFiltersSheet(metric: score, spots: recorder.spots, current: options) { options = $0 }
+        }
+        .sheet(isPresented: $choosingDay) {
+            RiderTopDaySheet(day: day) { date in day = date; period = .custom }
         }
         .task(id: RequestKey(filter: filter, revision: social.statisticsSynced)) { await load(filter) }
         .refreshable { await load(filter) }
     }
 
-    private func filters(spot: RiderSpot?) -> some View {
+    private func requestFilter(at now: Date, season: Int) -> RiderTopFilter {
+        let following: Bool? = options.followingOnly ? true : nil
+        if score == .rank {
+            return RiderTopFilter(metric: score.rawValue, spotID: nil, spot: nil, startAt: nil, endAt: nil,
+                                  season: season, followingOnly: following)
+        }
+        let spot = recorder.spots.first { $0.id == options.spot }
+        let country = options.country.map { code in
+            RiderTopSpots(recorder.spots.filter { $0.catalogueCountry == code })
+        }
+        let interval = period.interval(at: now, customDay: day)
+        return RiderTopFilter(metric: score.rawValue, spotID: nil, spot: nil,
+                              startAt: interval?.start.timeIntervalSince1970, endAt: interval?.end.timeIntervalSince1970,
+                              followingOnly: following, countrySpots: country,
+                              spotGroup: spot.map { RiderTopSpots([$0]) }, kiteBrand: options.brand,
+                              kiteModel: options.model, kiteSize: options.area)
+    }
+
+    private var filters: some View {
         HStack(alignment: .top, spacing: 7) {
             if score != .rank {
+                let title = period == .custom ? day.formatted(.dateTime.day().month(.abbreviated).year()) : period.title
                 Menu {
-                    Picker("Период", selection: $period) {
-                        ForEach(RiderTopPeriod.allCases) { Text($0.title).tag($0) }
+                    ForEach(RiderTopPeriod.allCases.filter { $0 != .custom }) { item in
+                        Button { period = item } label: {
+                            if period == item { Label(item.title, systemImage: "checkmark") }
+                            else { Text(item.title) }
+                        }
                     }
-                } label: { filterLabel(period.title) }
-                    .accessibilityLabel("Период, \(period.title)")
+                    Button { choosingDay = true } label: { Label("Выбрать свою дату", systemImage: "calendar") }
+                } label: { filterLabel(title) }
+                    .accessibilityLabel("Период, \(title)")
             }
             Menu {
                 Picker("Показатель", selection: $score) {
@@ -3060,10 +3883,18 @@ struct RiderTopsView: View {
                 }
             } label: { filterLabel(score.title) }
                 .accessibilityLabel("Показатель, \(score.title)")
-            if score != .rank {
-                Button { choosingSpot = true } label: { filterLabel(spot?.name ?? "Все споты") }
-                    .accessibilityLabel("Спот, \(spot?.name ?? "Все споты")")
+            let count = options.activeCount(for: score)
+            Button { choosingFilters = true } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: count > 0 ? "slider.horizontal.3" : "line.3.horizontal.decrease")
+                    if count > 0 { Text(count.formatted()).font(.caption.weight(.semibold)) }
+                }
+                .foregroundStyle(RiderTheme.accent)
+                .padding(.horizontal, 9).frame(minWidth: 44, minHeight: 44)
+                .background(RiderTheme.surface, in: RoundedRectangle(cornerRadius: 10))
             }
+            .accessibilityLabel("Фильтры")
+            .accessibilityValue(count.formatted())
         }
         .buttonStyle(.plain)
     }
@@ -3186,14 +4017,15 @@ struct RiderTopsView: View {
         .contentShape(.interaction, Rectangle())
     }
 
-    private func localRows(spot: RiderSpot?, filter: RiderTopFilter, progress: RiderSeasonProgress) -> [RiderTopEntry] {
+    private func localRows(filter: RiderTopFilter, progress: RiderSeasonProgress) -> [RiderTopEntry] {
+        guard filter.followingOnly != true else { return [] }
         if score == .rank {
             guard progress.points > 0 else { return [] }
             return [RiderTopEntry(id: "local", name: name, username: username, height: nil,
                                   airtime: nil, distance: nil, avatar: photo, kite: nil, board: nil, points: progress.points)]
         }
         let matches = recorder.history.filter {
-            (spot?.matches($0.setup) ?? true) && filter.contains($0.startedAt)
+            filter.matches($0.setup) && filter.contains($0.startedAt)
         }
         let records = RiderJumpScore.records(in: matches)
         guard let best = RiderJumpScore.best(for: score, in: records) else { return [] }
@@ -3207,15 +4039,33 @@ struct RiderTopsView: View {
 
     @MainActor private func load(_ filter: RiderTopFilter) async {
         guard RiderCommunity.endpoint != nil else { return }
-        do {
-            let rows = try await RiderCommunity.tops(filter)
-            guard !Task.isCancelled else { return }
-            remote = rows
-            failed = false
-            loadedFilter = filter
-        } catch {
-            if !Task.isCancelled { failed = true; loadedFilter = filter }
+        if let existing = requests[filter] {
+            await existing.value
+            return
         }
+        let request = Task { @MainActor in
+            defer { requests[filter] = nil }
+            let result: RankingResult
+            do {
+                let page = try await RiderCommunity.tops(filter)
+                result = filter.needsExpandedFilters && (page.filtersVersion ?? 0) < 2
+                    ? .requiresUpdate : .page(page, refreshFailed: false)
+            } catch {
+                let previous = cached.first { $0.filter == filter }?.result
+                if let page = previous?.loadedPage {
+                    result = .page(page, refreshFailed: true)
+                } else if previous?.needsUpgrade == true {
+                    result = .requiresUpdate
+                } else {
+                    result = .unavailable
+                }
+            }
+            cached.removeAll { $0.filter == filter }
+            cached.insert(CachedRanking(filter: filter, result: result), at: 0)
+            if cached.count > 12 { cached.removeLast() }
+        }
+        requests[filter] = request
+        await request.value
     }
 }
 

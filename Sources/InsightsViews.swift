@@ -34,27 +34,39 @@ struct KitePicker: View {
     var body: some View {
         NavigationStack {
             List {
-                if brandSearch.isEmpty, !recent.isEmpty {
+                let query = brandSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+                let brands = KiteCatalog.brands.filter { $0.matches(query) }
+                let models = KiteCatalog.models(matching: query)
+                if query.isEmpty, !recent.isEmpty {
                     Section("Недавние") {
                         ForEach(recent, id: \.self) { kite in
                             NavigationLink(kite) { sizeChoice(kite) }
                         }
                     }
                 }
-                if brandSearch.isEmpty, !setup.kite.isEmpty {
+                if query.isEmpty, !setup.kite.isEmpty {
                     NavigationLink("Изменить размер текущего кайта") { sizeChoice(setup.kite) }
                 }
-                Section("Бренды") {
-                    ForEach(KiteCatalog.brands.filter { $0.matches(brandSearch) }) { brand in
-                        NavigationLink(brand.name) {
-                            KiteModels(brand: brand, choose: choose)
+                if !models.isEmpty {
+                    Section("Модели") {
+                        ForEach(models) { model in
+                            NavigationLink(model.title) { sizeChoice(model.title) }
                         }
                     }
+                }
+                if !brands.isEmpty {
+                    Section("Бренды") {
+                        ForEach(brands) { brand in
+                            NavigationLink(brand.name) { KiteModels(brand: brand, choose: choose) }
+                        }
+                    }
+                } else if !query.isEmpty && models.isEmpty {
+                    Text("Бренды и модели не найдены").foregroundStyle(.secondary)
                 }
                 NavigationLink("Ввести кайт вручную") { KiteManualEntry(value: setup.kite, choose: choose) }
                 if !setup.kite.isEmpty { Button("Убрать выбранный кайт") { choose("", nil) } }
             }
-            .searchable(text: $brandSearch, prompt: "Поиск бренда")
+            .searchable(text: $brandSearch, placement: .navigationBarDrawer(displayMode: .always), prompt: "Бренд или модель кайта")
             .navigationTitle("Кайт")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
         }
@@ -150,15 +162,31 @@ struct BoardPicker: View {
     var body: some View {
         NavigationStack {
             List {
-                if search.isEmpty, !recentBoards.isEmpty {
+                let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+                let brands = BoardCatalog.brands.filter { $0.matches(query) }
+                let models = BoardCatalog.models(matching: query)
+                if query.isEmpty, !recentBoards.isEmpty {
                     Section("Недавние") {
                         ForEach(recentBoards, id: \.self) { board in Button(board.title) { choose(board) } }
                     }
                 }
-                Section("Бренды") {
-                    ForEach(BoardCatalog.brands.filter { $0.matches(search) }) { brand in
-                        NavigationLink(brand.name) { BoardModels(brand: brand, choose: choose) }
+                if !models.isEmpty {
+                    Section("Модели") {
+                        ForEach(models) { model in
+                            NavigationLink(model.title) {
+                                BoardSizes(brand: model.brand, model: model.value, choose: choose)
+                            }
+                        }
                     }
+                }
+                if !brands.isEmpty {
+                    Section("Бренды") {
+                        ForEach(brands) { brand in
+                            NavigationLink(brand.name) { BoardModels(brand: brand, choose: choose) }
+                        }
+                    }
+                } else if !query.isEmpty && models.isEmpty {
+                    Text("Бренды и модели не найдены").foregroundStyle(.secondary)
                 }
                 NavigationLink("Указать доску вручную") {
                     BoardManualEntry(brand: setup.boardDetails?.brand ?? "",
@@ -173,7 +201,7 @@ struct BoardPicker: View {
                     }
                 }
             }
-            .searchable(text: $search, prompt: "Поиск бренда доски")
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Бренд или модель доски")
             .navigationTitle("Доска")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
         }.tint(RiderTheme.accent)

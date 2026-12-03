@@ -477,7 +477,9 @@ class CommunityTests(unittest.TestCase):
 
     def test_story_likes_and_viewer_list(self):
         self.publish(self.me, "author")
-        viewer = self.publish(self.audience, "viewer")["mine"]
+        avatar = "/9j/2Q=="
+        viewer = self.call("PUT", "/me", self.audience, dict(
+            name="Viewer", username="viewer", totals=self.totals, records=[], avatar=avatar))["mine"]
         key = str(UUID(int=815))
         path = "/stories/" + key
         self.call("PUT", path, self.me, dict(id=key, caption="", photo="/9j/2Q=="))
@@ -492,6 +494,7 @@ class CommunityTests(unittest.TestCase):
         self.assertTrue(item["seen"])
         people = self.call("GET", path + "/viewers/0", self.me)["people"]
         self.assertEqual([(row["person"]["id"], row["liked"]) for row in people], [(viewer["id"], True)])
+        self.assertEqual(people[0]["person"]["avatar"], avatar)
         self.assertEqual(self.call("DELETE", path + "/like", self.audience), {"liked": False})
         self.assertFalse(self.call("GET", path + "/viewers/0", self.me)["people"][0]["liked"])
         self.now += 86400
@@ -562,7 +565,11 @@ class CommunityTests(unittest.TestCase):
         outgoing = message + "/reaction"
         incoming = f"/messages/{first}/{key}/reaction"
         self.call("PUT", message, self.me, {"text": "Привет"})
-        self.call("PUT", outgoing, self.me, {"emoji": "📌"}, expect=400)
+        self.call("PUT", outgoing, self.me, {"emoji": "текст"}, expect=400)
+        self.call("PUT", outgoing, self.me, {"emoji": "😀😀"}, expect=400)
+        for emoji in ("📌", "👩🏽‍💻", "🇪🇬", "9️⃣"):
+            self.assertEqual(self.call("PUT", outgoing, self.me, {"emoji": emoji}),
+                             [{"emoji": emoji, "count": 1, "mine": True}])
         self.call("PUT", incoming, third, {"emoji": "❤️"}, expect=404)
         self.call("DELETE", incoming, third, expect=404)
         mine = [{"emoji": "❤️", "count": 1, "mine": True}]
@@ -575,6 +582,126 @@ class CommunityTests(unittest.TestCase):
                          [{"emoji": "❤️", "count": 1, "mine": False}, {"emoji": "😂", "count": 1, "mine": True}])
         self.assertEqual(self.call("DELETE", incoming, self.audience), [{"emoji": "😂", "count": 1, "mine": False}])
         self.assertEqual(self.call("DELETE", outgoing, self.me), [])
+
+    def test_private_favorites_replies_forwarding_pins_and_message_deletion(self):
+        first = self.publish(self.me, "chat_author")["mine"]["id"]
+        second = self.publish(self.audience, "chat_recipient")["mine"]["id"]
+        third = "c" * 72
+        self.publish(third, "chat_stranger")
+        source, reply, forwarded, saved_post = (str(UUID(int=i)) for i in range(920, 924))
+        outgoing, incoming = f"/messages/{second}", f"/messages/{first}"
+        own_chat = f"/messages/{second}"
+        photo = b"\xff\xd8\xff\xd9"
+        attachment = dict(filename="ride.jpg", contentType="image/jpeg", data=base64.b64encode(photo).decode())
+        self.call("PUT", f"{outgoing}/{source}", self.me, {"text": "Каталка", "attachment": attachment})
+        reply_payload = {"text": "Класс!", "replyTo": source}
+        self.call("PUT", f"{own_chat}/{reply}", self.audience, reply_payload, expect=404)
+        for _ in range(2):
+            rows = self.call("PUT", f"{incoming}/{reply}", self.audience, reply_payload)
+            quote = next(row["reply"] for row in rows if row["id"] == reply)
+            self.assertEqual((quote["id"], quote["text"], quote["mine"]), (source, "Каталка", False))
+        self.call("PUT", f"{incoming}/{source}/pin", self.audience)
+        self.assertTrue(next(row for row in self.call("GET", outgoing, self.me) if row["id"] == source)["pinned"])
+
+        forward_path = f"{incoming}/{source}/forward"
+        payload = {"recipient": second, "id": forwarded}
+        self.call("PUT", forward_path, third, payload, expect=404)
+        self.call("PATCH", "/me", self.audience, {"publicProfile": False})
+        for _ in range(2):
+            self.call("PUT", forward_path, self.audience, payload)
+        saved = self.call("GET", own_chat, self.audience)
+        self.assertEqual([(row["id"], row["forwarded"]) for row in saved], [(forwarded, True)])
+        self.assertEqual(self.call("GET", f"{own_chat}/{forwarded}/attachment", self.audience, raw=True), photo)
+        self.call("GET", f"{own_chat}/{forwarded}/attachment", third, expect=404)
+        self.call("GET", f"{own_chat}/{forwarded}/attachment", self.me, expect=404)
+        self.assertNotIn(second, self.call("GET", "/unread", self.audience)["threads"])
+        self.assertNotIn(second, [peer["id"] for peer in self.call("GET", "/messages", self.audience)])
+
+        post = str(UUID(int=924))
+        self.call("PUT", f"/posts/{post}", self.me, dict(id=post, caption="Ветер", photo="/9j/2Q=="))
+        saved = self.call("PUT", f"{own_chat}/{saved_post}", self.audience, {"text": "", "postID": post})
+        self.assertEqual(next(row for row in saved if row["id"] == saved_post)["postID"], post)
+
+        self.call("DELETE", f"{incoming}/{source}", self.audience, expect=403)
+        rows = self.call("PUT", f"{incoming}/{source}/hide", self.audience)
+        self.assertEqual([row["id"] for row in rows], [reply])
+        self.assertFalse(rows[0]["reply"]["available"])
+        self.call("GET", f"{incoming}/{source}/attachment", self.audience, expect=404)
+        self.assertTrue(next(row["reply"]["available"] for row in self.call("GET", outgoing, self.me) if row["id"] == reply))
+        self.call("DELETE", f"{outgoing}/{source}", self.me)
+        remaining = self.call("GET", incoming, self.audience)
+        self.assertFalse(remaining[0]["reply"]["available"])
+        self.assertFalse(any(row["pinned"] for row in remaining))
+        self.assertEqual(self.call("GET", f"{own_chat}/{forwarded}/attachment", self.audience, raw=True), photo)
+        self.call("PUT", f"{own_chat}/{forwarded}/hide", self.audience)
+        self.call("GET", f"{own_chat}/{forwarded}/attachment", self.audience, expect=404)
+
+    def test_chat_removal_is_private_and_new_messages_reopen_it(self):
+        mine = self.publish(self.me, "inbox_author")["mine"]["id"]
+        other = self.publish(self.audience, "inbox_recipient")["mine"]["id"]
+        incoming, outgoing = f"/messages/{mine}", f"/messages/{other}"
+        old, fresh = (str(UUID(int=i)) for i in (925, 926))
+        self.call("PUT", f"{outgoing}/{old}", self.me, {"text": "Первое"})
+        unread = self.call("DELETE", incoming, self.audience)
+        self.assertEqual(unread["threads"], {})
+        self.assertEqual(self.call("GET", "/messages", self.audience), [])
+        self.assertEqual(self.call("GET", incoming, self.audience), [])
+        self.assertEqual([message["id"] for message in self.call("GET", outgoing, self.me)], [old])
+        self.call("PUT", f"{outgoing}/{fresh}", self.me, {"text": "Новое"})
+        self.assertEqual([message["id"] for message in self.call("GET", incoming, self.audience)], [fresh])
+        self.assertEqual([person["id"] for person in self.call("GET", "/messages", self.audience)], [mine])
+
+    def test_earlier_favorites_page_uses_stable_cursor_and_is_private(self):
+        owner = self.publish(self.me, "saved_owner")["mine"]["id"]
+        self.publish(self.audience, "other_reader")
+        favorites = f"/messages/{owner}"
+        messages = [str(UUID(int=950+i)) for i in range(125)]
+        with closing(sqlite3.connect(os.environ["RIDER_DB"])) as db, db:
+            db.executemany("INSERT INTO direct_messages VALUES (?,?,?,?,?,NULL)",
+                           ((key, owner, owner, self.now, str(index)) for index, key in enumerate(messages)))
+        self.call("PUT", f"{favorites}/{messages[0]}/pin", self.me)
+        recent = self.call("GET", favorites, self.me)
+        self.assertEqual(len(recent), 100)
+        self.assertEqual(recent[0]["id"], messages[0])
+        cursor = {k: recent[1][k] for k in ("id", "createdAt")}
+        before = self.call("POST", favorites + "/history", self.me, cursor)
+        self.assertEqual([row["id"] for row in before], messages[:26])
+        self.call("POST", favorites + "/history", self.audience, cursor, expect=404)
+
+    def test_top_filters_apply_before_picking_each_riders_best_ride(self):
+        first = self.publish(self.me, "first_jumper")["mine"]["id"]
+        spectator = self.publish(self.audience, "reader")["mine"]["id"]
+        other = "c" * 72
+        third = self.publish(other, "third_jumper")["mine"]["id"]
+        spot, other_spot, point = (str(UUID(int=i)) for i in range(930, 933))
+        day_start = self.now - 86400
+        local_ride = dict(self.ride, spot="Лагуна", spotID=point, height=6, kite="CORE XR7 · 9,5 м²")
+        records = [
+            local_ride,
+            dict(local_ride, id=str(UUID(int=933)), spotID=other_spot, height=15),
+            dict(local_ride, id=str(UUID(int=934)), height=16, kite="CORE XR6 · 10 m2"),
+            dict(local_ride, id=str(UUID(int=935)), height=17, startedAt=day_start-1),
+        ]
+        with closing(sqlite3.connect(os.environ["RIDER_DB"])) as db, db:
+            db.execute("INSERT INTO follows VALUES (?,?)", (spectator, first))
+            service.replace_records(db, first, service.score_rows(records))
+            service.replace_records(db, third, service.score_rows([dict(local_ride, height=19)]))
+        selector = dict(ids=[spot, point], names=["Лагуна"])
+        filters = dict(metric="height", withMyPlace=True, filtersVersion=2, followingOnly=True,
+                       countrySpots=selector, spotGroup=selector, kiteBrand="core", kiteModel="Core XR7",
+                       kiteSize=9.5, startAt=day_start, endAt=self.now)
+        result = self.call("POST", "/tops", self.audience, filters)
+        self.assertEqual(result["filtersVersion"], 2)
+        self.assertEqual([(row["id"], row["height"], row["position"]) for row in result["leaders"]], [(first, 6, 1)])
+        self.assertIsNone(result["myPlace"])
+        worldwide = self.call("POST", "/tops", self.audience, dict(filters, followingOnly=False))
+        self.assertEqual([row["id"] for row in worldwide["leaders"]], [third, first])
+        brand_only = self.call("POST", "/tops", self.audience, dict(filters, kiteModel=None, kiteSize=None))
+        self.assertEqual(brand_only["leaders"][0]["height"], 16)
+        rank = self.call("POST", "/tops", self.audience, dict(metric="rank", season=2026, followingOnly=True))
+        self.assertEqual([row["id"] for row in rank], [first])
+        self.call("PATCH", "/me", self.me, {"recordsPublic": False})
+        self.assertEqual(self.call("POST", "/tops", self.audience, filters)["leaders"], [])
 
     def test_demo_database_is_repeatable_and_exercises_privacy(self):
         def picture(*args, **kwargs):
