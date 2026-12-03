@@ -1487,7 +1487,7 @@ struct SpotForecast: Decodable {
         }
     }
 
-    private func nextWindWindow(for spot: RiderSpot, after now: Date) -> FavoriteWindow? {
+    func nextWindWindow(for spot: RiderSpot, after now: Date) -> FavoriteWindow? {
         guard let zone = TimeZone(identifier: timezone) else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone

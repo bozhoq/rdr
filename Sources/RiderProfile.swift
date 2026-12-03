@@ -372,10 +372,10 @@ enum RiderCommunity {
         return try JSONDecoder().decode([RiderMessage].self, from: data)
     }
 
-    static func earlierFavorites(before message: RiderMessage, account: String) async throws -> [RiderMessage] {
+    static func earlierMessages(before message: RiderMessage, with peer: String) async throws -> [RiderMessage] {
         struct Cursor: Encodable { let id: UUID; let createdAt: TimeInterval }
         let cursor = Cursor(id: message.id, createdAt: message.createdAt)
-        return try await decode("messages/\(account)/history", method: "POST", body: JSONEncoder().encode(cursor))
+        return try await decode("messages/\(peer)/earlier", method: "POST", body: JSONEncoder().encode(cursor))
     }
 
     static func pinMessage(_ id: UUID, with peer: String, pinned: Bool) async throws -> [RiderMessage] {

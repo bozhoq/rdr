@@ -108,6 +108,12 @@ CREATE TABLE IF NOT EXISTS message_pins(
     message TEXT NOT NULL REFERENCES direct_messages(id) ON DELETE CASCADE,
     PRIMARY KEY(first, second)
 );
+CREATE TABLE IF NOT EXISTS message_extra_pins(
+    message TEXT PRIMARY KEY NOT NULL REFERENCES direct_messages(id) ON DELETE CASCADE,
+    first TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    second TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS message_extra_pin_pair ON message_extra_pins(first,second);
 CREATE TABLE IF NOT EXISTS message_receipts(
     message TEXT PRIMARY KEY REFERENCES direct_messages(id) ON DELETE CASCADE,
     read INTEGER NOT NULL DEFAULT 0
@@ -805,30 +811,43 @@ def hide_chat_messages(db, owner, peer, key=None):
 
 def thread(db, owner, peer, before=None):
     before_date, before_id = before or (None, None)
-    query = """SELECT m.id,m.sender,m.body,m.created_at,m.post,a.filename,a.content_type,length(a.data),
+    first, second = sorted((owner, peer))
+    query = """WITH recent AS (
+        SELECT m.id FROM direct_messages m
+        WHERE ((m.sender=:owner AND m.recipient=:peer) OR (m.sender=:peer AND m.recipient=:owner))
+          AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=:owner AND h.message=m.id)
+          AND (:before_date IS NULL OR (m.created_at,m.id)<(:before_date,:before_id))
+        ORDER BY m.created_at DESC,m.id DESC LIMIT 100
+    ), included AS (
+        SELECT id FROM recent
+        UNION SELECT message FROM message_pins
+            WHERE :before_date IS NULL AND first=:first AND second=:second
+        UNION SELECT message FROM message_extra_pins
+            WHERE :before_date IS NULL AND first=:first AND second=:second
+    )
+    SELECT m.id,m.sender,m.body,m.created_at,m.post,a.filename,a.content_type,length(a.data),
         x.message IS NOT NULL,coalesce(x.read,0),own.emoji,other.emoji,c.reply_to,c.forwarded_from,
-        pm.message IS NOT NULL, quote.id,quote.sender,substr(quote.body,1,160),
+        pm.message IS NOT NULL OR extra.message IS NOT NULL, quote.id,quote.sender,substr(quote.body,1,160),
         quote.post IS NOT NULL,qa.content_type
-    FROM direct_messages m LEFT JOIN message_attachments a ON a.message=m.id
+    FROM included JOIN direct_messages m ON m.id=included.id
+    LEFT JOIN message_attachments a ON a.message=m.id
     LEFT JOIN message_receipts x ON x.message=m.id
-    LEFT JOIN message_reactions own ON own.message=m.id AND own.owner=?
-    LEFT JOIN message_reactions other ON other.message=m.id AND other.owner=? AND m.sender<>m.recipient
+    LEFT JOIN message_reactions own ON own.message=m.id AND own.owner=:owner
+    LEFT JOIN message_reactions other ON other.message=m.id AND other.owner=:peer AND m.sender<>m.recipient
     LEFT JOIN message_context c ON c.message=m.id
-    LEFT JOIN message_pins pm ON pm.message=m.id
+    LEFT JOIN message_pins pm ON pm.message=m.id AND pm.first=:first AND pm.second=:second
+    LEFT JOIN message_extra_pins extra ON extra.message=m.id
     LEFT JOIN direct_messages quote ON quote.id=c.reply_to
-        AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=? AND h.message=quote.id)
+        AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=:owner AND h.message=quote.id)
     LEFT JOIN message_attachments qa ON qa.message=quote.id
-    WHERE ((m.sender=? AND m.recipient=?) OR (m.sender=? AND m.recipient=?))
-        AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=? AND h.message=m.id)
-        AND (? IS NULL OR (m.created_at,m.id)<(?,?))
-    ORDER BY (? IS NULL AND pm.message IS NOT NULL) DESC,m.created_at DESC,m.id DESC LIMIT 100"""
+    WHERE NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=:owner AND h.message=m.id)
+    ORDER BY m.created_at,m.id"""
     shared = {}
     output = []
-    rows = db.execute(query, (owner, peer, owner, owner, peer, peer, owner, owner,
-                              before_date, before_date, before_id, before_date))
+    rows = db.execute(query, dict(owner=owner, peer=peer, first=first, second=second,
+                                  before_date=before_date, before_id=before_id))
     for (key, sender, body, date, post, filename, mime, size, delivered, read, mine, theirs,
-         reply_id, forwarded, pinned, quote_id, author, quote_text, quote_post, quote_media) in sorted(
-             rows, key=lambda row: (row[3], row[0])):
+         reply_id, forwarded, pinned, quote_id, author, quote_text, quote_post, quote_media) in rows:
         if post and post not in shared:
             shared[post] = next(iter(feed(db, owner, "single", post)), None)
         entry = shared.get(post)
@@ -1132,7 +1151,7 @@ def application(env, start_response):
     rider_path = re.fullmatch(r"/riders/([a-z0-9_]{2,64})(?:/(followers|following))?", path)
     attachment_path = re.fullmatch(r"/messages/([0-9a-f]{64})/([a-fA-F0-9-]{36})/attachment", path)
     message_reaction = re.fullmatch(r"/messages/([0-9a-f]{64})/([a-fA-F0-9-]{36})/reaction", path)
-    favorites_history = re.fullmatch(r"/messages/([0-9a-f]{64})/history", path)
+    message_history = re.fullmatch(r"/messages/([0-9a-f]{64})/(history|earlier)", path)
     message_action = re.fullmatch(r"/messages/([0-9a-f]{64})/([a-fA-F0-9-]{36})/(pin|forward|hide)", path)
     direct_path = re.fullmatch(r"/messages/([0-9a-f]{64})(?:/([a-fA-F0-9-]{36}))?", path)
     media_path = re.fullmatch(r"/posts/([a-fA-F0-9-]{36})/(photo|video)", path)
@@ -1538,8 +1557,9 @@ def application(env, start_response):
                 return send("200 OK", activity(db, owner))
             elif (path, method) == ("/messages", "GET"):
                 return send("200 OK", inbox(db, owner))
-            elif method == "POST" and favorites_history:
-                if favorites_history[1] != owner:
+            elif method == "POST" and message_history:
+                peer, route = message_history.groups()
+                if route == "history" and peer != owner:
                     return send("404 Not Found", {"error": "unknown chat"})
                 try:
                     raw = read_json(env, 512)
@@ -1548,7 +1568,7 @@ def application(env, start_response):
                         raise ValueError()
                 except (KeyError, ValueError, TypeError):
                     return send("400 Bad Request", {"error": "invalid history cursor"})
-                return send("200 OK", thread(db, owner, owner, before=(date, key)))
+                return send("200 OK", thread(db, owner, peer, before=(date, key)))
             elif message_action:
                 peer, raw_id, action = message_action.groups()
                 try:
@@ -1569,12 +1589,14 @@ def application(env, start_response):
                 elif action == "pin":
                     pair = sorted((owner, peer))
                     if method == "PUT":
-                        db.execute("""INSERT INTO message_pins VALUES (?,?,?)
-                            ON CONFLICT(first,second) DO UPDATE SET message=excluded.message""",
-                                   (*pair, message_id))
+                        db.execute("""INSERT OR IGNORE INTO message_extra_pins(message,first,second)
+                            SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM message_pins
+                                                           WHERE first=? AND second=? AND message=?)""",
+                                   (message_id, *pair, *pair, message_id))
                     else:
                         db.execute("DELETE FROM message_pins WHERE first=? AND second=? AND message=?",
                                    (*pair, message_id))
+                        db.execute("DELETE FROM message_extra_pins WHERE message=?", (message_id,))
                 else:
                     try:
                         raw = read_json(env, 512)

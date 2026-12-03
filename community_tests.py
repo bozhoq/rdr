@@ -601,7 +601,13 @@ class CommunityTests(unittest.TestCase):
             quote = next(row["reply"] for row in rows if row["id"] == reply)
             self.assertEqual((quote["id"], quote["text"], quote["mine"]), (source, "Каталка", False))
         self.call("PUT", f"{incoming}/{source}/pin", self.audience)
-        self.assertTrue(next(row for row in self.call("GET", outgoing, self.me) if row["id"] == source)["pinned"])
+        for _ in range(2):
+            self.call("PUT", f"{outgoing}/{reply}/pin", self.me)
+        for path, account in ((incoming, self.audience), (outgoing, self.me)):
+            rows = self.call("GET", path, account)
+            self.assertEqual([row["id"] for row in rows if row["pinned"]], [source, reply])
+        self.call("DELETE", f"{incoming}/{reply}/pin", self.audience)
+        self.assertEqual([row["id"] for row in self.call("GET", outgoing, self.me) if row["pinned"]], [source])
 
         forward_path = f"{incoming}/{source}/forward"
         payload = {"recipient": second, "id": forwarded}
@@ -659,14 +665,37 @@ class CommunityTests(unittest.TestCase):
         with closing(sqlite3.connect(os.environ["RIDER_DB"])) as db, db:
             db.executemany("INSERT INTO direct_messages VALUES (?,?,?,?,?,NULL)",
                            ((key, owner, owner, self.now, str(index)) for index, key in enumerate(messages)))
-        self.call("PUT", f"{favorites}/{messages[0]}/pin", self.me)
+            db.execute("INSERT INTO message_pins VALUES (?,?,?)", (owner, owner, messages[0]))
+        self.call("PUT", f"{favorites}/{messages[1]}/pin", self.me)
         recent = self.call("GET", favorites, self.me)
-        self.assertEqual(len(recent), 100)
-        self.assertEqual(recent[0]["id"], messages[0])
-        cursor = {k: recent[1][k] for k in ("id", "createdAt")}
+        self.assertEqual(len(recent), 102)
+        self.assertEqual([row["id"] for row in recent if row["pinned"]], messages[:2])
+        self.assertEqual([row["id"] for row in recent[-100:]], messages[25:])
+        cursor = {k: recent[2][k] for k in ("id", "createdAt")}
         before = self.call("POST", favorites + "/history", self.me, cursor)
-        self.assertEqual([row["id"] for row in before], messages[:26])
+        self.assertEqual([row["id"] for row in before], messages[:25])
         self.call("POST", favorites + "/history", self.audience, cursor, expect=404)
+        self.assertEqual(self.call("POST", favorites + "/earlier", self.audience, cursor), [])
+        self.call("DELETE", f"{favorites}/{messages[0]}/pin", self.me)
+        self.assertEqual([row["id"] for row in self.call("GET", favorites, self.me) if row["pinned"]], [messages[1]])
+        self.call("PUT", f"{favorites}/{messages[1]}/hide", self.me)
+        self.assertFalse(any(row["pinned"] for row in self.call("GET", favorites, self.me)))
+
+    def test_chat_history_contains_only_its_visible_messages(self):
+        owner = self.publish(self.me, "earlier_author")["mine"]["id"]
+        peer = self.publish(self.audience, "earlier_peer")["mine"]["id"]
+        other = "c" * 72
+        self.publish(other, "earlier_stranger")
+        first, last = (str(UUID(int=i)) for i in (1080, 1081))
+        self.call("PUT", f"/messages/{peer}/{first}", self.me, {"text": "Первое"})
+        cursor_message = self.call("PUT", f"/messages/{owner}/{last}", self.audience, {"text": "Последнее"})[-1]
+        cursor = {k: cursor_message[k] for k in ("id", "createdAt")}
+        path = f"/messages/{peer}/earlier"
+        self.assertEqual([row["id"] for row in self.call("POST", path, self.me, cursor)], [first])
+        self.assertEqual(self.call("POST", path, other, cursor), [])
+        self.call("PUT", f"/messages/{peer}/{first}/hide", self.me)
+        self.assertEqual(self.call("POST", path, self.me, cursor), [])
+        self.assertEqual([row["id"] for row in self.call("POST", f"/messages/{owner}/earlier", self.audience, cursor)], [first])
 
     def test_top_filters_apply_before_picking_each_riders_best_ride(self):
         first = self.publish(self.me, "first_jumper")["mine"]["id"]

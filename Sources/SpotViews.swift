@@ -97,15 +97,10 @@ struct SpotsView: View {
                 BestSpotsToday(recorder: recorder, goToRecording: goToRecording)
             } label: { Label(day.title, systemImage: "wind") }
         }
-        if !favorites.isEmpty {
-            Section("Ближайшее окно в избранном") {
-                let values = favoriteForecasts.flatMap { $0.target == request.spots ? $0.values : nil }
-                FavoriteWindRow(forecasts: values, recorder: recorder, goToRecording: goToRecording)
-            }
-        }
         Section("Избранные споты") {
             if favorites.isEmpty { Text("Нажмите звезду в карточке спота").foregroundStyle(.secondary) }
-            ForEach(favorites) { spot in spotRow(spot) }
+            let forecasts = favoriteForecasts.flatMap { $0.target == request.spots ? $0.values : nil }
+            ForEach(favorites) { spot in spotRow(spot, showsWindWindow: true, forecasts: forecasts) }
         }
         catalogueRows
     }
@@ -115,7 +110,8 @@ struct SpotsView: View {
                    go: { catalogue.move(to: $0) }) { spot in spotRow(spot) }
     }
 
-    private func spotRow(_ spot: RiderSpot, showArea: Bool = false) -> some View {
+    private func spotRow(_ spot: RiderSpot, showArea: Bool = false, showsWindWindow: Bool = false,
+                         forecasts: [(RiderSpot, SpotForecast)]? = nil) -> some View {
         NavigationLink {
             SpotDetailView(recorder: recorder, original: spot, goToRecording: goToRecording)
         } label: {
@@ -123,6 +119,10 @@ struct SpotsView: View {
                 Text(spot.name)
                 if showArea && !spot.areaLabel.isEmpty {
                     Text(spot.areaLabel).font(.caption).foregroundStyle(.secondary)
+                }
+                if showsWindWindow {
+                    FavoriteWindSummary(spot: spot, forecasts: forecasts)
+                        .padding(.leading, 12)
                 }
             }
         }
@@ -137,50 +137,41 @@ struct SpotsView: View {
     }
 }
 
-private struct FavoriteWindRow: View {
+private struct FavoriteWindSummary: View {
+    let spot: RiderSpot
     let forecasts: [(RiderSpot, SpotForecast)]?
-    let recorder: SessionRecorder
-    let goToRecording: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            content
-        }
-        .frame(minHeight: 46, alignment: .leading)
-        .animation(nil, value: forecasts == nil)
-    }
-
-    @ViewBuilder private var content: some View {
-        if let forecasts {
-            if forecasts.isEmpty {
-                Text("Прогноз для избранного недоступен").foregroundStyle(.secondary)
-            } else {
-                TimelineView(.everyMinute) { context in
-                    if let window = SpotForecast.nearestWindWindow(after: context.date, forecasts: forecasts) {
-                        NavigationLink {
-                            SpotDetailView(recorder: recorder, original: window.spot, goToRecording: goToRecording)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(window.spot.name).font(.headline)
-                                Text(timeLabel(window, relativeTo: context.date)).font(.subheadline)
+        Group {
+            if let forecasts {
+                if let forecast = forecasts.first(where: { $0.0.id == spot.id })?.1 {
+                    TimelineView(.everyMinute) { context in
+                        if let window = forecast.nextWindWindow(for: spot, after: context.date) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(timeLabel(window, relativeTo: context.date), systemImage: "wind")
+                                    .foregroundStyle(RiderTheme.accent)
+                                    .fontWeight(.semibold)
                                 ViewThatFits(in: .horizontal) {
-                                    HStack(spacing: 9) { windValues(window.weather) }
-                                    VStack(alignment: .leading, spacing: 5) { windValues(window.weather) }
+                                    HStack(spacing: 6) { windValues(window.weather) }
+                                    VStack(alignment: .leading, spacing: 4) { windValues(window.weather) }
                                 }
                                 if window.weather.thunder {
-                                    Label("В прогнозе гроза", systemImage: "cloud.bolt.rain").font(.caption)
+                                    Label("В прогнозе гроза", systemImage: "cloud.bolt.rain")
+                                        .foregroundStyle(.secondary)
                                 }
                             }
+                        } else {
+                            Text("Сегодня и завтра нет ветрового окна").foregroundStyle(.secondary)
                         }
-                    } else {
-                        Text("Сегодня и завтра нет окна от часа с ветром от 4 м/с")
-                            .foregroundStyle(.secondary)
                     }
+                } else {
+                    Text("Прогноз недоступен").foregroundStyle(.secondary)
                 }
+            } else {
+                Text("Загружаем прогноз").foregroundStyle(.secondary)
             }
-        } else {
-            Text("Загружаем прогноз избранных спотов").foregroundStyle(.secondary)
         }
+        .font(.caption)
     }
 
     @ViewBuilder private func windValues(_ weather: SpotForecast.WindowSummary) -> some View {

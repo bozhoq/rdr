@@ -2574,6 +2574,32 @@ private struct RiderMessageAnchors: PreferenceKey {
     }
 }
 
+private enum RiderThreadCoordinate: Hashable {
+    case history
+}
+
+private enum RiderThreadPosition: Equatable {
+    case nearLatest, recent, history
+
+    init(offset: CGFloat) {
+        if offset > 180 {
+            self = .history
+        } else if offset > 48 {
+            self = .recent
+        } else {
+            self = .nearLatest
+        }
+    }
+}
+
+private struct RiderThreadPositionKey: PreferenceKey {
+    static var defaultValue: RiderThreadPosition { .nearLatest }
+
+    static func reduce(value: inout RiderThreadPosition, nextValue: () -> RiderThreadPosition) {
+        value = nextValue()
+    }
+}
+
 struct RiderThreadView: View {
     @EnvironmentObject private var social: RiderSocialStore
     @Environment(\.scenePhase) private var phase
@@ -2584,9 +2610,9 @@ struct RiderThreadView: View {
     private var chatStyle = RiderChatStyle()
     @State private var conversation: RiderPerson?
     @State private var messages: [RiderMessage]?
-    @State private var olderFavorites: [RiderMessage] = []
-    @State private var loadingFavoritesHistory = false
-    @State private var favoritesHistoryEnded = false
+    @State private var olderMessages: [RiderMessage] = []
+    @State private var loadingHistory = false
+    @State private var historyEnded = false
     @State private var historyCursor: RiderMessage?
     @State private var messageRevision = 0
     @State private var reactionTarget: RiderMessage?
@@ -2599,6 +2625,8 @@ struct RiderThreadView: View {
     @State private var replyingTo: RiderMessage?
     @State private var scrollToMessage: UUID?
     @State private var pinHighlight: PinHighlight?
+    @State private var lastVisitedPin: UUID?
+    @State private var threadPosition = RiderThreadPosition.nearLatest
     @State private var savingReaction = false
     @State private var reactionNotice: String?
     @State private var visible = false
@@ -2646,13 +2674,19 @@ struct RiderThreadView: View {
     private var visibleMessages: [RiderMessage] {
         let recent = messages ?? []
         let recentIDs = Set(recent.map(\.id))
-        return (recent + olderFavorites.filter { !recentIDs.contains($0.id) }).sorted {
+        // Every visible pin is sent in the current snapshot, including pins from earlier pages.
+        let older = olderMessages.filter { !recentIDs.contains($0.id) }.map { message in
+            var entry = message
+            entry.pinned = false
+            return entry
+        }
+        return (recent + older).sorted {
             $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt < $1.createdAt
         }
     }
 
-    private var canLoadEarlierFavorites: Bool {
-        isFavorites && !favoritesHistoryEnded && (messages?.count ?? 0) >= 100
+    private var canLoadEarlierMessages: Bool {
+        !historyEnded && (messages?.count ?? 0) >= 100
     }
 
     private var pendingFile: URL? {
@@ -2669,25 +2703,7 @@ struct RiderThreadView: View {
     var body: some View {
         VStack(spacing: 0) {
             RiderChatPlayerBar(playback: playback)
-            if let pinned = messages?.first(where: { $0.pinned == true }) {
-                Button {
-                    composingText = false
-                    scrollToMessage = pinned.id
-                    pinHighlight = PinHighlight(message: pinned.id)
-                } label: {
-                    Label {
-                        Text(pinned.preview).lineLimit(1)
-                    } icon: {
-                        Image(systemName: "pin.fill").foregroundStyle(RiderTheme.accent)
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, 14)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(.bar)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Закреплено. " + pinned.preview)
-            }
+            pinnedBanner
             chatViewport
             if selecting { selectionBar } else { composer }
         }
@@ -2799,6 +2815,41 @@ struct RiderThreadView: View {
         }
     }
 
+    @ViewBuilder private var pinnedBanner: some View {
+        let pins = (messages ?? []).reversed().filter { $0.pinned == true }
+        if !pins.isEmpty {
+            let previous = pins.firstIndex { $0.id == lastVisitedPin }
+            let index = previous.map { ($0 + 1) % pins.count } ?? 0
+            let pin = pins[index]
+            Button {
+                composingText = false
+                scrollToMessage = pin.id
+                pinHighlight = PinHighlight(message: pin.id)
+                lastVisitedPin = pin.id
+            } label: {
+                HStack(spacing: 7) {
+                    Label {
+                        Text(pin.preview).lineLimit(1)
+                    } icon: {
+                        Image(systemName: "pin.fill").foregroundStyle(RiderTheme.accent)
+                    }
+                    if pins.count > 1 {
+                        Text("\(index + 1)/\(pins.count)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(.bar)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Закреплено. " + pin.preview)
+            .accessibilityValue(pins.count > 1 ? "\(index + 1) из \(pins.count)" : "")
+        }
+    }
+
     private var chatViewport: some View {
         GeometryReader { viewport in
             ZStack {
@@ -2826,10 +2877,14 @@ struct RiderThreadView: View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 0) {
-                    Color.clear
-                        .frame(height: 1)
-                        .accessibilityHidden(true)
-                        .id("threadLatest")
+                    GeometryReader { marker in
+                        let offset = -marker.frame(in: .named(RiderThreadCoordinate.history)).minY
+                        Color.clear.preference(key: RiderThreadPositionKey.self,
+                                               value: RiderThreadPosition(offset: offset))
+                    }
+                    .frame(height: 1)
+                    .accessibilityHidden(true)
+                    .id("threadLatest")
                     // The newest bubbles are measured first, even if older attachments have variable heights.
                     LazyVStack(spacing: 9) {
                         if let outgoingPreview {
@@ -2841,30 +2896,34 @@ struct RiderThreadView: View {
                                 .scaleEffect(x: 1, y: -1)
                                 .id(message.id)
                         }
-                        if canLoadEarlierFavorites {
+                        if canLoadEarlierMessages {
                             Button {
-                                Task { await loadEarlierFavorites() }
+                                Task { await loadEarlierMessages() }
                             } label: {
-                                if loadingFavoritesHistory { ProgressView() }
-                                else { Label("Более ранние сообщения", systemImage: "clock.arrow.circlepath") }
+                                if loadingHistory { ProgressView() }
+                                else { Label("Загрузить более ранние сообщения", systemImage: "clock.arrow.circlepath") }
                             }
                             .font(.footnote).buttonStyle(.bordered)
                             .scaleEffect(x: 1, y: -1)
-                            .disabled(loadingFavoritesHistory || savingReaction || sending)
+                            .disabled(loadingHistory || savingReaction || sending)
                         }
                     }
                     .padding(14)
                 }
             }
+            .coordinateSpace(name: RiderThreadCoordinate.history)
             .scaleEffect(x: 1, y: -1)
             .scrollIndicators(.hidden)
+            .onPreferenceChange(RiderThreadPositionKey.self) { threadPosition = $0 }
             .scrollDismissesKeyboard(.interactively)
             .contentShape(Rectangle())
             .simultaneousGesture(TapGesture().onEnded {
                 if reactionTarget == nil && !selecting { composingText = false }
             })
-            .onChange(of: messages.last?.id) { _, _ in
-                scroll.scrollTo("threadLatest", anchor: .top)
+            .onChange(of: messages.last?.id) { previous, _ in
+                if previous == nil || threadPosition == .nearLatest {
+                    scroll.scrollTo("threadLatest", anchor: .top)
+                }
             }
             .onChange(of: outgoingPreview != nil) { _, sending in
                 if sending { scroll.scrollTo("threadLatest", anchor: .top) }
@@ -2876,6 +2935,26 @@ struct RiderThreadView: View {
                 }
             }
             .refreshable { await load() }
+            .overlay(alignment: .bottomTrailing) {
+                if threadPosition == .history, recorder.beganAt == nil {
+                    Button {
+                        lastVisitedPin = nil
+                        pinHighlight = nil
+                        withAnimation { scroll.scrollTo("threadLatest", anchor: .top) }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(RiderTheme.action, in: Circle())
+                            .contentShape(Circle())
+                            .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("К последним сообщениям")
+                    .padding(.trailing, 14).padding(.bottom, 12)
+                }
+            }
         }
     }
 
@@ -3328,7 +3407,7 @@ struct RiderThreadView: View {
                     latest.removeAll { $0.id == target.id }
                 }
                 messages = latest
-                olderFavorites.removeAll { $0.id == target.id }
+                olderMessages.removeAll { $0.id == target.id }
             }
             clearSelection()
             await social.refreshUnread()
@@ -3347,7 +3426,6 @@ struct RiderThreadView: View {
             }
             do {
                 messages = try await update()
-                for index in olderFavorites.indices { olderFavorites[index].pinned = false }
             } catch {
                 reactionNotice = "Не удалось выполнить действие. Проверь подключение к Rider."
             }
@@ -3366,7 +3444,7 @@ struct RiderThreadView: View {
             do {
                 let reactions = try await RiderCommunity.setMessageReaction(emoji, for: id, with: peer.id)
                 if let index = messages?.firstIndex(where: { $0.id == id }) { messages?[index].reactions = reactions }
-                if let index = olderFavorites.firstIndex(where: { $0.id == id }) { olderFavorites[index].reactions = reactions }
+                if let index = olderMessages.firstIndex(where: { $0.id == id }) { olderMessages[index].reactions = reactions }
             } catch {
                 if visible { reactionNotice = "Не удалось изменить реакцию. Проверь подключение к Rider." }
             }
@@ -3408,21 +3486,21 @@ struct RiderThreadView: View {
         }
     }
 
-    @MainActor private func loadEarlierFavorites() async {
-        guard canLoadEarlierFavorites, !loadingFavoritesHistory,
-              let cursor = historyCursor ?? messages?.first(where: { $0.pinned != true }) else { return }
-        loadingFavoritesHistory = true
+    @MainActor private func loadEarlierMessages() async {
+        guard canLoadEarlierMessages, !loadingHistory,
+              let cursor = historyCursor ?? messages?.suffix(100).first else { return }
+        loadingHistory = true
         let revision = messageRevision
-        defer { loadingFavoritesHistory = false }
+        defer { loadingHistory = false }
         do {
-            let page = try await RiderCommunity.earlierFavorites(before: cursor, account: peer.id)
+            let page = try await RiderCommunity.earlierMessages(before: cursor, with: peer.id)
             guard !Task.isCancelled, revision == messageRevision, visible else { return }
-            favoritesHistoryEnded = page.count < 100
+            historyEnded = page.count < 100
             historyCursor = page.first
-            let seen = Set(olderFavorites.map(\.id))
-            olderFavorites.insert(contentsOf: page.filter { !seen.contains($0.id) }, at: 0)
+            let seen = Set(olderMessages.map(\.id))
+            olderMessages.insert(contentsOf: page.filter { !seen.contains($0.id) }, at: 0)
         } catch {
-            if visible { reactionNotice = "Не удалось загрузить сохранённые сообщения. Попробуй ещё раз." }
+            if visible { reactionNotice = "Не удалось загрузить ранние сообщения. Попробуй ещё раз." }
         }
     }
 
