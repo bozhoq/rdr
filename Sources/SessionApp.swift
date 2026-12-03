@@ -712,20 +712,43 @@ struct GearPresetEditor: View {
 
     var body: some View {
         Form {
-            TextField("Название комплекта", text: $name)
-                .onChange(of: name) { _, _ in saveFailed = false }
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label {
+                        Text("Название комплекта").font(.subheadline.weight(.semibold))
+                    } icon: {
+                        Image(systemName: "textformat").font(.subheadline.weight(.semibold))
+                            .frame(width: 18, height: 20).foregroundStyle(RiderTheme.accent)
+                    }
+                    .accessibilityHidden(true)
+                    TextField("Название комплекта", text: $name, prompt: Text("Например, На сильный ветер"))
+                        .padding(.horizontal, 10).padding(.vertical, 9)
+                        .background(RiderTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+                        .accessibilityHint("Обязательное поле")
+                        .onChange(of: name) { _, _ in saveFailed = false }
+                }
+                .padding(.vertical, 3)
+            } footer: {
+                Text("Введите название, чтобы сохранить комплект.")
+            }
             Button { showingKites = true } label: {
                 LabeledContent {
                     Text(equipment.kiteTitle.isEmpty ? "Выбрать" : equipment.kiteTitle)
                 } label: {
-                    Label { Text("Кайт") } icon: { EquipmentGlyph(kind: .kite).rendered().frame(width: 18, height: 20) }
+                    Label { Text("Кайт") } icon: {
+                        EquipmentGlyph(kind: .kite).rendered().frame(width: 18, height: 20)
+                            .foregroundStyle(RiderTheme.accent).accessibilityHidden(true)
+                    }
                 }
             }
             Button { showingBoards = true } label: {
                 LabeledContent {
                     Text(equipment.boardTitle.isEmpty ? "Выбрать" : equipment.boardTitle)
                 } label: {
-                    Label { Text("Доска") } icon: { EquipmentGlyph(kind: .board).rendered().frame(width: 18, height: 20) }
+                    Label { Text("Доска") } icon: {
+                        EquipmentGlyph(kind: .board).rendered().frame(width: 18, height: 20)
+                            .foregroundStyle(RiderTheme.accent).accessibilityHidden(true)
+                    }
                 }
             }
             Button("Сохранить комплект") {
