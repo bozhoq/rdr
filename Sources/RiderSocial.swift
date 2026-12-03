@@ -324,6 +324,31 @@ struct RiderComment: Decodable, Identifiable {
     var date: Date { Date(timeIntervalSince1970: createdAt) }
 }
 
+private struct RiderCommentThread: Identifiable {
+    let comment: RiderComment
+    let depth: Int
+    var id: UUID { comment.id }
+
+    static func ordered(_ comments: [RiderComment]) -> [Self] {
+        let ids = Set(comments.map(\.id))
+        let children = Dictionary(grouping: comments) { comment in
+            comment.replyTo.flatMap { ids.contains($0) ? $0 : nil }
+        }
+        var result: [Self] = []
+        var visited: Set<UUID> = []
+        var remaining = (children[nil] ?? []).reversed().map { Self(comment: $0, depth: 0) }
+        while let entry = remaining.popLast() {
+            guard visited.insert(entry.id).inserted else { continue }
+            result.append(entry)
+            remaining.append(contentsOf: (children[entry.id] ?? []).reversed().map {
+                Self(comment: $0, depth: entry.depth + 1)
+            })
+        }
+        result.append(contentsOf: comments.filter { visited.insert($0.id).inserted }.map { Self(comment: $0, depth: 0) })
+        return result
+    }
+}
+
 struct RiderTopEntry: Decodable, Identifiable {
     let id: String
     let name: String
@@ -1011,8 +1036,11 @@ struct RiderQuickEmojiStrip: View {
 private struct RiderCommentsView: View {
     @EnvironmentObject private var social: RiderSocialStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let postID: UUID
     @State private var comments: [RiderComment]?
+    @State private var revealComment: UUID?
     @State private var loading = false
     @State private var sending = false
     @State private var draft = ""
@@ -1030,23 +1058,7 @@ private struct RiderCommentsView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if let comments {
-                        if comments.isEmpty {
-                            Text("Пока нет комментариев").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        ForEach(comments) { comment in
-                            commentRow(comment).padding(.leading, comment.replyTo == nil ? 0 : 20)
-                        }
-                    } else if loading {
-                        ProgressView("Загружаем комментарии")
-                    } else if error != nil {
-                        Button("Обновить комментарии") { Task { await load() } }
-                    }
-                }
-                .padding(16)
-            }
+            commentList
             .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom, spacing: 0) { editor }
             .navigationTitle("Комментарии")
@@ -1081,6 +1093,36 @@ private struct RiderCommentsView: View {
             }
         }
         .task(id: postID) { await load() }
+    }
+
+    private var commentList: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if let comments {
+                        if comments.isEmpty {
+                            Text("Пока нет комментариев").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        ForEach(RiderCommentThread.ordered(comments)) { entry in
+                            commentRow(entry.comment)
+                                .padding(.leading, CGFloat(min(entry.depth, textSize.isAccessibilitySize ? 1 : 2)) * 14)
+                                .id(entry.id)
+                        }
+                    } else if loading {
+                        ProgressView("Загружаем комментарии")
+                    } else if error != nil {
+                        Button("Обновить комментарии") { Task { await load() } }
+                    }
+                }
+                .padding(16)
+            }
+            .onChange(of: revealComment) { _, id in
+                guard let id else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
+                    scroll.scrollTo(id, anchor: .center)
+                }
+            }
+        }
     }
 
     private var editor: some View {
@@ -1230,7 +1272,7 @@ private struct RiderCommentsView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         if !keyboardVisible { detent = Self.compactDetent }
         draft = ""
-        change(onFailure: { draft = savedDraft }) {
+        change(onFailure: { draft = savedDraft }, reveal: parent == nil ? nil : id) {
             let result = try await RiderCommunity.submitComment(text, id: id, for: postID, replyTo: parent)
             draft = ""
             draftID = UUID()
@@ -1239,7 +1281,7 @@ private struct RiderCommentsView: View {
         }
     }
 
-    private func change(onFailure: (() -> Void)? = nil,
+    private func change(onFailure: (() -> Void)? = nil, reveal: UUID? = nil,
                         _ action: @escaping @MainActor () async throws -> [RiderComment]) {
         guard !loading, !sending else { return }
         sending = true
@@ -1248,6 +1290,9 @@ private struct RiderCommentsView: View {
             defer { sending = false }
             do {
                 comments = try await action()
+                if let reveal, comments?.contains(where: { $0.id == reveal }) == true {
+                    revealComment = reveal
+                }
                 if let result = try? await RiderCommunity.postDetails(postID) {
                     social.commentSummaries[postID] = result.commentSummary
                 }
@@ -3516,6 +3561,7 @@ private struct RiderTopFiltersSheet: View {
     @Binding var followingOnly: Bool
     let metric: RiderTopMetric
     let spots: [RiderSpot]
+    let current: RiderTopOptions
     let apply: (RiderTopOptions) -> Void
     @State private var draft: RiderTopOptions
     @State private var choosingSpot = false
@@ -3526,6 +3572,7 @@ private struct RiderTopFiltersSheet: View {
          followingOnly: Binding<Bool>, apply: @escaping (RiderTopOptions) -> Void) {
         self.metric = metric
         self.spots = spots
+        self.current = current
         self.apply = apply
         _followingOnly = followingOnly
         _draft = State(initialValue: current)
@@ -3608,13 +3655,16 @@ private struct RiderTopFiltersSheet: View {
                 dismiss()
             }
             .font(.subheadline.weight(.medium))
+            .buttonStyle(RiderTopFilterActionStyle(role: .reset))
+            .disabled(draft.activeCount == 0 && current.activeCount == 0)
             Button("Применить") {
                 apply(draft)
                 dismiss()
             }
             .font(.subheadline.weight(.bold))
+            .buttonStyle(RiderTopFilterActionStyle(role: .apply))
+            .disabled(draft.activeCount == 0 && draft == current)
         }
-        .buttonStyle(RiderTopFilterActionStyle())
         .padding(14)
         .background(.bar)
     }
@@ -3622,16 +3672,28 @@ private struct RiderTopFiltersSheet: View {
 }
 
 private struct RiderTopFilterActionStyle: ButtonStyle {
+    enum Role { case apply, reset }
+
+    @Environment(\.isEnabled) private var enabled
+    let role: Role
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(Color.primary)
+            .foregroundStyle(!enabled ? Color.secondary : role == .apply ? Color.white : RiderTheme.danger)
             .multilineTextAlignment(.center)
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, minHeight: 48)
-            .background(Color(uiColor: configuration.isPressed ? .secondarySystemFill : .tertiarySystemFill),
-                        in: RoundedRectangle(cornerRadius: 12))
+            .background(background(pressed: configuration.isPressed), in: RoundedRectangle(cornerRadius: 12))
             .contentShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func background(pressed: Bool) -> Color {
+        guard enabled else { return Color(uiColor: .tertiarySystemFill) }
+        switch role {
+        case .apply: return RiderTheme.action.opacity(pressed ? 0.86 : 1)
+        case .reset: return RiderTheme.danger.opacity(pressed ? 0.24 : 0.14)
+        }
     }
 }
 
@@ -3776,7 +3838,7 @@ private struct RiderTopRangeSheet: View {
             .safeAreaInset(edge: .bottom) {
                 Button("Применить") { apply(range); dismiss() }
                     .font(.subheadline.weight(.bold))
-                    .buttonStyle(RiderTopFilterActionStyle())
+                    .buttonStyle(RiderTopFilterActionStyle(role: .apply))
                     .padding(14)
                     .background(.bar)
             }
@@ -3911,7 +3973,11 @@ struct RiderTopsView: View {
                     Section {
                         let label = score == .rank ? "по уровню" : score == .height ? "по высоте" : score == .airtime ? "по зависанию" : "по дистанции"
                         if let place = remote?.myPlace {
-                            Label("Твоё место \(label) · №\(place)", systemImage: "person.crop.circle")
+                            Label {
+                                Text("Твоё место \(label) · №\(place)")
+                            } icon: {
+                                RiderAvatar(photo: photo, size: 30).accessibilityHidden(true)
+                            }
                         } else {
                             Text("Пока нет результата для этого фильтра").foregroundStyle(.secondary)
                         }

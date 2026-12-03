@@ -349,6 +349,7 @@ private struct Tabs: View {
     @AppStorage("rider.profilePhoto") private var profilePhoto = Data()
     @State private var tabAvatar: UIImage?
     @State private var riderPath: [RiderDestination] = []
+    @State private var tabRevision: [Tab: Int] = [:]
     @State private var showingAccountMenu = false
     @State private var editAfterAccountMenu = false
     @State private var editProfileRequested = false
@@ -398,6 +399,15 @@ private struct Tabs: View {
 
     private enum Tab: Hashable {
         case feed, spot, record, tops, rider
+    }
+
+    private struct TabRootID: Hashable {
+        let tab: Tab
+        let revision: Int
+    }
+
+    private func rootID(_ tab: Tab) -> TabRootID {
+        TabRootID(tab: tab, revision: tabRevision[tab, default: 0])
     }
 
     private var statisticsMonitor: some View {
@@ -452,12 +462,14 @@ private struct Tabs: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             NavigationStack { RiderFeedView(recorder: recorder) }
+                .id(rootID(.feed))
                 .tabItem { Label("Лента", systemImage: "rectangle.stack") }
                 .tag(Tab.feed)
 
             NavigationStack {
                 SpotsView(recorder: recorder) { selectedTab = .record }
             }
+            .id(rootID(.spot))
             .tabItem { Label { Text("Спот") } icon: { Image(uiImage: RiderSpotIcon.image) } }
             .tag(Tab.spot)
 
@@ -470,15 +482,17 @@ private struct Tabs: View {
                     selectedTab = .rider
                 }
             }
+            .id(rootID(.record))
             .tabItem { Label { Text("Каталка") } icon: { Image(uiImage: Self.rideIcon) } }
             .tag(Tab.record)
 
             NavigationStack { RiderTopsView(recorder: recorder) }
+                .id(rootID(.tops))
                 .tabItem { Label("Топы", systemImage: "trophy") }
                 .tag(Tab.tops)
 
             NavigationStack(path: $riderPath) {
-                RiderProfileView(startsInEditor: startupProfileSetup, recorder: recorder,
+                RiderProfileView(startsInEditor: startupProfileSetup && tabRevision[.rider] == nil, recorder: recorder,
                                  importOffline: importOffline, editRequested: $editProfileRequested)
                     .navigationDestination(for: RiderDestination.self) { destination in
                         switch destination {
@@ -492,6 +506,7 @@ private struct Tabs: View {
                         }
                     }
             }
+            .id(rootID(.rider))
             .tabItem {
                 Label {
                     Text("Райдер")
@@ -505,9 +520,12 @@ private struct Tabs: View {
 
         }
         .background {
-            RiderTabLongPress {
+            RiderTabGestures(onReselect: {
+                if selectedTab == .rider { riderPath.removeAll() }
+                tabRevision[selectedTab, default: 0] += 1
+            }, onRiderLongPress: {
                 if recorder.live == nil { showingAccountMenu = true }
-            }
+            })
         }
         .sheet(isPresented: $showingAccountMenu, onDismiss: {
             if editAfterAccountMenu {
@@ -574,17 +592,23 @@ private struct Tabs: View {
     }
 }
 
-private struct RiderTabLongPress: UIViewRepresentable {
-    let action: () -> Void
+private struct RiderTabGestures: UIViewRepresentable {
+    let onReselect: () -> Void
+    let onRiderLongPress: () -> Void
 
     func makeUIView(context: Context) -> Host { Host() }
-    func updateUIView(_ view: Host, context: Context) { view.action = action }
+    func updateUIView(_ view: Host, context: Context) {
+        view.onReselect = onReselect
+        view.onRiderLongPress = onRiderLongPress
+    }
     static func dismantleUIView(_ view: Host, coordinator: ()) { view.detach() }
 
     final class Host: UIView, UIGestureRecognizerDelegate {
-        var action: (() -> Void)?
+        var onReselect: (() -> Void)?
+        var onRiderLongPress: (() -> Void)?
         private weak var attachedWindow: UIWindow?
-        private lazy var press = UILongPressGestureRecognizer(target: self, action: #selector(handle))
+        private lazy var press = UILongPressGestureRecognizer(target: self, action: #selector(handlePress))
+        private lazy var tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -593,34 +617,55 @@ private struct RiderTabLongPress: UIViewRepresentable {
             guard let window else { return }
             isUserInteractionEnabled = false
             press.delegate = self
+            tap.delegate = self
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesBegan = false
+            tap.delaysTouchesEnded = false
             window.addGestureRecognizer(press)
+            window.addGestureRecognizer(tap)
             attachedWindow = window
         }
 
         func detach() {
             attachedWindow?.removeGestureRecognizer(press)
+            attachedWindow?.removeGestureRecognizer(tap)
             attachedWindow = nil
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let (bar, item) = tabItem(at: touch) else { return false }
+            if gestureRecognizer === press { return item === bar.items?.last }
+            return item === bar.selectedItem
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            gestureRecognizer === tap || otherGestureRecognizer === tap
+        }
+
+        private func tabItem(at touch: UITouch) -> (UITabBar, UITabBarItem)? {
             var ancestor = touch.view
             var label: String?
             while let view = ancestor {
                 if let bar = view as? UITabBar, let items = bar.items, !items.isEmpty {
-                    if let label, items.contains(where: { $0.title == label }) { return items.last?.title == label }
+                    if let label, let item = items.first(where: { $0.title == label }) { return (bar, item) }
                     let area = bar.safeAreaLayoutGuide.layoutFrame
                     let point = touch.location(in: bar)
-                    return area.width > 0 && point.x >= area.maxX - area.width / CGFloat(items.count)
-                        && point.x <= area.maxX
+                    guard area.width > 0, area.contains(point) else { return nil }
+                    let offset = min(items.count - 1, Int((point.x - area.minX) / area.width * CGFloat(items.count)))
+                    let index = bar.effectiveUserInterfaceLayoutDirection == .rightToLeft ? items.count - 1 - offset : offset
+                    return (bar, items[index])
                 }
                 if view.isAccessibilityElement, let name = view.accessibilityLabel { label = name }
                 ancestor = view.superview
             }
-            return false
+            return nil
         }
 
-        @objc private func handle() {
-            if press.state == .began { action?() }
+        @objc private func handleTap() { onReselect?() }
+
+        @objc private func handlePress() {
+            if press.state == .began { onRiderLongPress?() }
         }
     }
 }

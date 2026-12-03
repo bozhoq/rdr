@@ -993,6 +993,34 @@ class CommunityTests(unittest.TestCase):
         self.call("DELETE", path + "/comments/" + reply, other)
         self.assertEqual(self.call("GET", "/activity", self.audience), [])
 
+    def test_comment_replies_stay_under_parent_and_load_old_ancestors(self):
+        author = self.publish(self.me, "author")["mine"]["id"]
+        self.publish(self.audience, "reader")
+        post = str(UUID(int=2800))
+        path = "/posts/" + post
+        self.call("PUT", path, self.me, dict(id=post, caption="Каталка", photo="/9j/2Q=="))
+        thread = path + "/comments"
+        parent, unrelated, reply, deeper = [str(UUID(int=index)) for index in range(2801, 2805)]
+        self.call("PUT", thread + "/" + parent, self.me, {"text": "Первый комментарий"})
+        self.now += 1
+        self.call("PUT", thread + "/" + unrelated, self.me, {"text": "Другая ветка"})
+        self.now += 1
+        posted = self.call("PUT", thread + "/" + reply, self.audience, {"text": "Ответ", "replyTo": parent})
+        self.assertEqual([comment["id"] for comment in posted], [parent, reply, unrelated])
+        self.now += 1
+        with closing(sqlite3.connect(os.environ["RIDER_DB"])) as db, db:
+            db.executemany("INSERT INTO post_comments VALUES (?,?,?,?,?)",
+                           ((str(UUID(int=3000+i)), post, author, self.now + i, "Новый комментарий") for i in range(100)))
+        self.now += 101
+        self.call("PUT", thread + "/" + deeper, self.me, {"text": "Ответ на ответ", "replyTo": reply})
+        rows = self.call("GET", thread, self.audience)
+        self.assertEqual([comment["id"] for comment in rows[:3]], [parent, reply, deeper])
+        self.assertEqual(rows[2]["replyTo"], reply)
+        self.assertEqual(len(rows), 102)
+        self.call("DELETE", thread + "/" + reply, self.audience)
+        rows = self.call("GET", thread, self.me)
+        self.assertIsNone(next(row for row in rows if row["id"] == deeper)["replyTo"])
+
     def test_private_member_placement_outside_public_fifty(self):
         for _ in range(2):
             self.call("PUT", "/membership", self.me)

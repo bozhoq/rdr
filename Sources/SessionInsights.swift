@@ -85,6 +85,52 @@ struct RiderPublicRide: Codable, Equatable, Identifiable {
     }
 }
 
+enum RiderKitSpotOrder: String, CaseIterable, Identifiable {
+    case mostTime = "Сначала больше наката"
+    case leastTime = "Сначала меньше наката"
+
+    var id: Self { self }
+}
+
+struct RiderKitSpotUsage: Identifiable {
+    struct Pair: Hashable {
+        let kite: String
+        let board: String
+        let spot: String
+    }
+
+    let id: Pair
+    let seconds: Double
+    let count: Int
+
+    static func summarize(_ rides: [RiderPublicRide], order: RiderKitSpotOrder) -> [Self] {
+        var pairs: [Pair: (seconds: Double, count: Int)] = [:]
+        var spotTotals: [String: Double] = [:]
+        for ride in rides {
+            guard let kite = ride.kite, !kite.isEmpty, let board = ride.board, !board.isEmpty,
+                  let spot = ride.spot, !spot.isEmpty, ride.seconds.isFinite, ride.seconds > 0 else { continue }
+            let pair = Pair(kite: kite, board: board, spot: spot)
+            let previous = pairs[pair, default: (0, 0)]
+            pairs[pair] = (previous.seconds + ride.seconds, previous.count + 1)
+            spotTotals[spot, default: 0] += ride.seconds
+        }
+        return pairs.map { pair, total in
+            Self(id: pair, seconds: total.seconds, count: total.count)
+        }.sorted { first, second in
+            let a = first.id
+            let b = second.id
+            if a.spot != b.spot {
+                let left = spotTotals[a.spot, default: 0]
+                let right = spotTotals[b.spot, default: 0]
+                if left != right { return order == .mostTime ? left > right : left < right }
+                return a.spot < b.spot
+            }
+            if first.seconds != second.seconds { return first.seconds > second.seconds }
+            return (a.kite, a.board) < (b.kite, b.board)
+        }
+    }
+}
+
 struct RiderJumpHeightSummary {
     let average: Double
     let rideAverageBounds: ClosedRange<Double>?

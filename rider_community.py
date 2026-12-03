@@ -856,21 +856,50 @@ def comment_summary(db, post_id):
 
 
 def comments(db, post_id, owner):
-    query = """SELECT c.id,c.author,c.created_at,c.body,p.document,parent.id,pp.document,
+    query = """WITH RECURSIVE newest(id) AS (
+        SELECT c.id FROM post_comments c JOIN public_profiles p ON p.id=c.author
+        WHERE c.post=? ORDER BY c.created_at DESC,c.id DESC LIMIT 100
+    ), visible(id) AS (
+        SELECT id FROM newest
+        UNION
+        SELECT parent.id FROM visible v JOIN comment_replies x ON x.comment=v.id
+        JOIN post_comments parent ON parent.id=x.parent AND parent.post=?
+        JOIN public_profiles p ON p.id=parent.author
+        LIMIT 200
+    )
+    SELECT c.id,c.author,c.created_at,c.body,p.document,
+        CASE WHEN pp.id IS NOT NULL THEN parent.id END,pp.document,
         (SELECT count(*) FROM comment_likes l JOIN public_profiles r ON r.id=l.owner WHERE l.comment=c.id),
         EXISTS(SELECT 1 FROM comment_likes WHERE comment=c.id AND owner=?)
-        FROM post_comments c JOIN public_profiles p ON p.id=c.author
+        FROM visible v JOIN post_comments c ON c.id=v.id JOIN public_profiles p ON p.id=c.author
         LEFT JOIN comment_replies x ON x.comment=c.id LEFT JOIN post_comments parent ON parent.id=x.parent
         LEFT JOIN public_profiles pp ON pp.id=parent.author
-        WHERE c.post=? ORDER BY c.created_at DESC,c.id DESC LIMIT 100"""
+        ORDER BY c.created_at,c.id"""
     output = []
-    for comment_id, author_id, created_at, body, document, parent, parent_doc, likes, liked in reversed(list(db.execute(query, (owner, post_id)))):
+    for comment_id, author_id, created_at, body, document, parent, parent_doc, likes, liked in db.execute(query, (post_id, post_id, owner)):
         person = rider_card(author_id, document)
         output.append({"id": comment_id, "createdAt": created_at, "text": body,
                        "author": person["name"], "username": person["username"], "avatar": person["avatar"],
                        "premium": person["premium"], "replyTo": parent, "replyName": (json.loads(parent_doc).get("username") or json.loads(parent_doc)["name"]) if parent_doc else None,
                        "authorID": author_id, "mine": author_id == owner, "likes": likes, "liked": bool(liked)})
-    return output
+    # Match the thread order in current iOS clients so earlier builds also show replies in place.
+    visible_ids = {entry["id"] for entry in output}
+    children = {}
+    for entry in output:
+        parent = entry["replyTo"]
+        children.setdefault(parent if parent in visible_ids else None, []).append(entry)
+    ordered, visited = [], set()
+    pending = list(reversed(children.get(None, ())))
+    while pending:
+        entry = pending.pop()
+        key = entry["id"]
+        if key in visited:
+            continue
+        visited.add(key)
+        ordered.append(entry)
+        pending.extend(reversed(children.get(key, ())))
+    ordered.extend(entry for entry in output if entry["id"] not in visited)
+    return ordered
 
 
 KITE_SIZE_SUFFIX = re.compile(r"\s*(?:·\s*|\s+)(\d{1,2}(?:[.,]\d+)?)\s*(?:м²|m²|м2|m2|м|m)$", re.IGNORECASE)

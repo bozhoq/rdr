@@ -14,6 +14,22 @@ import FoundationXML
         LocationSample(timestamp: origin.addingTimeInterval(t), latitude: lat, longitude: lon, horizontalAccuracyMeters: accuracy, speedMetersPerSecond: speed, speedAccuracyMetersPerSecond: speedAccuracy)
     }
     static func main() throws {
+        let kitRides = [
+            RiderPublicRide(id: UUID(), startedAt: 0, seconds: 900, jumps: 0, height: nil, airtime: nil,
+                           distance: nil, spot: "Лагуна", kite: "9 м²", board: "Твинтип"),
+            RiderPublicRide(id: UUID(), startedAt: 0, seconds: 800, jumps: 0, height: nil, airtime: nil,
+                           distance: nil, spot: "Лагуна", kite: "12 м²", board: "Твинтип"),
+            RiderPublicRide(id: UUID(), startedAt: 0, seconds: 1400, jumps: 0, height: nil, airtime: nil,
+                           distance: nil, spot: "Мыс", kite: "9 м²", board: "Твинтип"),
+            RiderPublicRide(id: UUID(), startedAt: 0, seconds: 5000, jumps: 0, height: nil, airtime: nil,
+                           distance: nil, spot: "Без комплекта"),
+        ]
+        let busiest = RiderKitSpotUsage.summarize(kitRides, order: .mostTime)
+        let quietest = RiderKitSpotUsage.summarize(kitRides, order: .leastTime)
+        check(busiest.map { $0.id.spot } == ["Лагуна", "Лагуна", "Мыс"] && busiest[0].seconds == 900,
+              "Rank a spot by total usage across its kits, preserving kit rows")
+        check(quietest.map { $0.id.spot } == ["Мыс", "Лагуна", "Лагуна"],
+              "Least-used spots first while incomplete rides are excluded")
         let example = RiderStatisticsExample.rides()
         check(example.count == 120 && Set(example.compactMap(\.spot)).count == 4 &&
               Set(example.compactMap(\.kite)).count == 5, "Statistics example has independent spots and kits")
