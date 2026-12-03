@@ -11,6 +11,7 @@ private struct RiderStoryViewer: Decodable, Identifiable {
 private struct RiderStoryViewerPage: Decodable {
     let people: [RiderStoryViewer]
     let nextOffset: Int?
+    let total: Int?
 }
 
 struct RiderStory: Decodable, Identifiable {
@@ -375,6 +376,7 @@ private struct RiderStorySlide: View {
     @State private var confirmDelete = false
     @State private var deleting = false
     @State private var showingViewers = false
+    @State private var viewerPreview: RiderStoryViewerPage?
     @State private var changingLike = false
     @State private var draft = ""
     @State private var draftID = UUID()
@@ -407,6 +409,13 @@ private struct RiderStorySlide: View {
         .tint(.white)
         .preferredColorScheme(.dark)
         .task(id: loadAttempt) { await load() }
+        .task(id: story.mine && phase == .active && !showingViewers && !unavailable) {
+            guard story.mine, phase == .active, !showingViewers, !unavailable else { return }
+            while !Task.isCancelled {
+                await refreshViewerPreview()
+                do { try await Task.sleep(for: .seconds(5)) } catch { break }
+            }
+        }
         .onChange(of: playing, initial: true) { _, active in updatePlayback(active) }
         .task(id: startedAt) {
             guard let startedAt, playing else { return }
@@ -576,14 +585,7 @@ private struct RiderStorySlide: View {
                     .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
             }
             if story.mine {
-                Button { showingViewers = true } label: {
-                    Label("Зрители", systemImage: "eye")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                viewersButton
             } else {
                 if replySent {
                     Label("Ответ отправлен", systemImage: "checkmark")
@@ -625,6 +627,43 @@ private struct RiderStorySlide: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .background(.black)
+    }
+
+    private var viewersButton: some View {
+        Button { showingViewers = true } label: {
+            HStack(spacing: 8) {
+                if let viewers = viewerPreview?.people, !viewers.isEmpty {
+                    HStack(spacing: -7) {
+                        ForEach(viewers.prefix(3)) { viewer in
+                            RiderAvatar(photo: viewer.person.avatar ?? Data(), size: 25)
+                                .overlay { Circle().strokeBorder(.black, lineWidth: 1.5) }
+                        }
+                    }
+                    .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "eye").accessibilityHidden(true)
+                }
+                if let count = viewerPreview?.total, count > 0 {
+                    Text("Зрители · \(count.formatted())").monospacedDigit()
+                } else {
+                    Text("Зрители")
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Открывает список зрителей")
+    }
+
+    @MainActor private func refreshViewerPreview() async {
+        do {
+            let page: RiderStoryViewerPage = try await RiderCommunity.decode(story.path + "/viewers/preview")
+            guard !Task.isCancelled else { return }
+            viewerPreview = page
+        } catch { /* Keep the last successful preview during a connection outage. */ }
     }
 
     private func playbackTime(at now: TimeInterval) -> TimeInterval {

@@ -764,15 +764,15 @@ def visible_stories(db, owner):
             for key,author,document,caption,created,video,seen,liked in rows]
 
 
-def story_viewers(db, key, offset):
-    people = []
+def story_viewers(db, key, owner, offset, limit=30):
+    total = db.execute("SELECT count(*) FROM story_views WHERE story=? AND viewer<>?", (key, owner)).fetchone()[0]
+    # Repeated views keep their original row, so insertion order matches first views.
     rows = db.execute("""SELECT p.id,p.document,l.viewer IS NOT NULL FROM story_views v
         JOIN profiles p ON p.id=v.viewer LEFT JOIN story_likes l ON l.story=v.story AND l.viewer=v.viewer
-        JOIN stories s ON s.id=v.story WHERE v.story=? AND v.viewer<>s.owner
-        ORDER BY v.viewer LIMIT 31 OFFSET ?""", (key, offset))
-    for viewer, document, liked in rows:
-        people.append(dict(person=rider_card(viewer, document), liked=bool(liked)))
-    return {"people":people[:30], "nextOffset":offset+30 if len(people)>30 else None}
+        WHERE v.story=? AND v.viewer<>?
+        ORDER BY v.rowid LIMIT ? OFFSET ?""", (key, owner, limit, offset))
+    people = [dict(person=rider_card(viewer, document), liked=bool(liked)) for viewer, document, liked in rows]
+    return {"people": people, "total": total, "nextOffset": offset + limit if offset + limit < total else None}
 
 
 MESSAGE_EMOJIS = ("❤️", "😂", "🎉", "😢", "😮", "😅", "😊")
@@ -1490,7 +1490,7 @@ def application(env, start_response):
                 return send("200 OK", unread_summary(db, owner))
             elif (path, method) == ("/stories", "GET"):
                 return send("200 OK", visible_stories(db, owner))
-            elif (story_path := re.fullmatch(r"/stories/([a-fA-F0-9-]{36})(?:/(media|seen|like|viewers/([0-9]{1,9})))?", path)):
+            elif (story_path := re.fullmatch(r"/stories/([a-fA-F0-9-]{36})(?:/(media|seen|like|viewers/([0-9]{1,9}|preview)))?", path)):
                 try:
                     key = identifier(story_path[1])
                 except ValueError:
@@ -1534,7 +1534,9 @@ def application(env, start_response):
                     if story_path[3]:
                         if story[0] != owner:
                             return send("404 Not Found", {"error": "unknown story"})
-                        return send("200 OK", story_viewers(db, key, int(story_path[3])))
+                        if story_path[3] == "preview":
+                            return send("200 OK", story_viewers(db, key, owner, 0, limit=3))
+                        return send("200 OK", story_viewers(db, key, owner, int(story_path[3])))
                     if story[0] == owner or not db.execute("SELECT 1 FROM profiles WHERE id=?", (owner,)).fetchone():
                         return send("403 Forbidden", {"error": "invalid story viewer"})
                     if method == "PUT":

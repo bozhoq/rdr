@@ -501,6 +501,32 @@ class CommunityTests(unittest.TestCase):
         self.call("PUT", path + "/like", self.audience, expect=404)
         self.call("GET", path + "/viewers/0", self.me, expect=404)
 
+    def test_story_viewer_preview_has_total_first_avatars_and_owner_privacy(self):
+        self.publish(self.me, "preview_author")
+        self.publish(self.audience, "preview_reader")
+        key = str(UUID(int=807))
+        path = "/stories/" + key
+        self.call("PUT", path, self.me, dict(id=key, caption="", photo="/9j/2Q=="))
+        self.call("PUT", path + "/seen", self.me)
+        self.assertEqual(self.call("GET", path + "/viewers/preview", self.me)["total"], 0)
+        viewers = [f"{member:064x}" for member in range(232, 200, -1)]
+        with closing(sqlite3.connect(os.environ["RIDER_DB"])) as db, db:
+            for index, viewer in enumerate(viewers):
+                db.execute("INSERT INTO profiles VALUES (?,?)",
+                           (viewer, json.dumps(dict(name=f"Viewer {index}", avatar="/9j/2Q=="))))
+                db.execute("INSERT INTO story_views VALUES (?,?)", (key, viewer))
+        preview = self.call("GET", path + "/viewers/preview", self.me)
+        self.assertEqual(preview["total"], len(viewers))
+        self.assertEqual([item["person"]["id"] for item in preview["people"]], viewers[:3])
+        self.assertTrue(all(item["person"]["avatar"] == "/9j/2Q==" for item in preview["people"]))
+        first = self.call("GET", path + "/viewers/0", self.me)
+        self.assertEqual(first["nextOffset"], 30)
+        self.assertEqual([item["person"]["id"] for item in first["people"]], viewers[:30])
+        tail = self.call("GET", path + "/viewers/30", self.me)
+        self.assertEqual([item["person"]["id"] for item in tail["people"]], viewers[30:])
+        self.assertIsNone(tail["nextOffset"])
+        self.call("GET", path + "/viewers/preview", self.audience, expect=404)
+
     def test_stories_expire_and_voice_attachments_are_private(self):
         rider = self.publish(self.me, "author")["mine"]
         viewer = self.publish(self.audience, "viewer")["mine"]
