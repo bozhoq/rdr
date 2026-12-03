@@ -1078,6 +1078,33 @@ struct RiderSpot: Codable, Identifiable, Hashable {
     }
 }
 
+struct RiderPostLocation: Codable {
+    let name: String
+    let latitude: Double?
+    let longitude: Double?
+
+    func spot(in catalogue: [RiderSpot]) -> RiderSpot? {
+        if latitude == nil && longitude == nil {
+            let named = catalogue.filter { $0.matchesName(name) }
+            return named.count == 1 ? named.first : nil
+        }
+        guard let latitude, let longitude,
+              let attached = RiderSpot(name: name, latitude: String(latitude), longitude: String(longitude)) else {
+            return nil
+        }
+        func matches(_ lat: Double, _ lon: Double) -> Bool {
+            abs(lat - latitude) <= 0.00001 && abs(lon - longitude) <= 0.00001
+        }
+        let matchesAtPoint = catalogue.filter { spot in
+            matches(spot.latitude, spot.longitude) ||
+                spot.accessPoints?.contains { matches($0.latitude, $0.longitude) } == true
+        }
+        if matchesAtPoint.count == 1 { return matchesAtPoint.first }
+        let namedAtPoint = matchesAtPoint.filter { $0.matchesName(name) }
+        return namedAtPoint.count == 1 ? namedAtPoint.first : attached
+    }
+}
+
 enum SpotRoadTravel {
     static func durationLabel(_ seconds: TimeInterval) -> String? {
         guard seconds.isFinite, (0...604800).contains(seconds) else { return nil }

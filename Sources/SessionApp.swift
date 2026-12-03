@@ -9,10 +9,29 @@ private struct RiderOpenOwnProfileKey: EnvironmentKey {
     static let defaultValue: (() -> Void)? = nil
 }
 
+struct RiderSpotDestination: Hashable {
+    let spot: RiderSpot
+    var requestID: UUID? = nil
+}
+
+struct RiderPostSpotNavigation {
+    let catalogue: [RiderSpot]
+    let open: (RiderSpot) -> Void
+}
+
+private struct RiderPostSpotNavigationKey: EnvironmentKey {
+    static let defaultValue: RiderPostSpotNavigation? = nil
+}
+
 extension EnvironmentValues {
     var riderOpenOwnProfile: (() -> Void)? {
         get { self[RiderOpenOwnProfileKey.self] }
         set { self[RiderOpenOwnProfileKey.self] = newValue }
+    }
+
+    var riderPostSpotNavigation: RiderPostSpotNavigation? {
+        get { self[RiderPostSpotNavigationKey.self] }
+        set { self[RiderPostSpotNavigationKey.self] = newValue }
     }
 }
 
@@ -350,6 +369,7 @@ private struct Tabs: View {
     @State private var tabAvatar: UIImage?
     @State private var riderPath: [RiderDestination] = []
     @State private var spotResetRequest = 0
+    @State private var spotPath: [RiderSpotDestination] = []
     @State private var showingAccountMenu = false
     @State private var editAfterAccountMenu = false
     @State private var editProfileRequested = false
@@ -456,8 +476,11 @@ private struct Tabs: View {
                 .tabItem { Label("Лента", systemImage: "rectangle.stack") }
                 .tag(Tab.feed)
 
-            NavigationStack {
+            NavigationStack(path: $spotPath) {
                 SpotsView(recorder: recorder, resetRequest: spotResetRequest) { selectedTab = .record }
+                    .navigationDestination(for: RiderSpotDestination.self) { destination in
+                        SpotDetailView(recorder: recorder, original: destination.spot) { selectedTab = .record }
+                    }
             }
             .tabItem { Label { Text("Спот") } icon: { Image(uiImage: RiderSpotIcon.image) } }
             .tag(Tab.spot)
@@ -559,6 +582,10 @@ private struct Tabs: View {
         .environment(\.riderOpenOwnProfile, {
             riderPath = []
             selectedTab = .rider
+        })
+        .environment(\.riderPostSpotNavigation, RiderPostSpotNavigation(catalogue: recorder.spots) { spot in
+            spotPath = [RiderSpotDestination(spot: spot, requestID: UUID())]
+            selectedTab = .spot
         })
         .tint(RiderTheme.accent)
         .modifier(RiderOfflineSharePrompt(recorder: recorder, online: connectionAvailable,

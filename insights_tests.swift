@@ -390,6 +390,21 @@ import FoundationXML
         check(jaimeSLS?.sizes.contains("136 × 41 см") == true, "Search by Cyrillic and keep the board model's verified dimensions")
 
         let spot = RiderSpot(name: "  Тестовый спот  ", latitude: "55,75", longitude: "37.62")!
+        let sameName = RiderSpot(name: spot.name, latitude: "44.60", longitude: "33.50")!
+        let attached = RiderPostLocation(name: spot.name, latitude: 55.750001, longitude: 37.62)
+        check(attached.spot(in: [sameName, spot])?.id == spot.id,
+              "A saved geotag opens the spot at its coordinates among namesakes")
+        var groupedSpot = spot
+        groupedSpot.accessPoints = [.init(id: sameName.id, name: "Старт", latitude: 44.60, longitude: 33.50)]
+        let accessTag = RiderPostLocation(name: "Старт", latitude: 44.60, longitude: 33.50)
+        check(accessTag.spot(in: [groupedSpot])?.id == groupedSpot.id,
+              "A geotag at an access point opens the matching catalogue spot")
+        let nameOnly = RiderPostLocation(name: spot.name, latitude: nil, longitude: nil)
+        check(nameOnly.spot(in: [spot])?.id == spot.id && nameOnly.spot(in: [spot, sameName]) == nil,
+              "A name-only geotag opens when the catalogue match is unambiguous")
+        let shared = RiderPostLocation(name: spot.name, latitude: 45.5, longitude: 34.5).spot(in: [spot])
+        check(shared?.latitude == 45.5 && shared?.longitude == 34.5 && shared?.id != spot.id,
+              "An uncatalogued geotag preserves the coordinates shared by the author")
         check(spot.name == "Тестовый спот" && spot.latitude == 55.75 && spot.longitude == 37.62, "Parse decimal commas in spot coordinates")
         var spotWithShore = spot
         spotWithShore.waterBearing = 0

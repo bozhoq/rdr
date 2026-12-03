@@ -6,17 +6,6 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct RiderPostLocation: Codable {
-    let name: String
-    let latitude: Double?
-    let longitude: Double?
-
-    var mapURL: URL? {
-        guard let latitude, let longitude else { return nil }
-        return RiderSpot(name: name, latitude: String(latitude), longitude: String(longitude))?.yandexURL
-    }
-}
-
 struct RiderPostEquipment: Codable, Hashable {
     let name: String
     let kite: String
@@ -1675,6 +1664,7 @@ struct RiderFeedView: View {
 
 struct RiderFeedCard: View {
     @EnvironmentObject private var social: RiderSocialStore
+    @Environment(\.riderPostSpotNavigation) private var spotNavigation
     @AppStorage("rider.accountID") private var accountID = ""
     let post: RiderPost
     let author: String
@@ -1715,6 +1705,24 @@ struct RiderFeedCard: View {
 
     private var commentSummary: RiderCommentSummary? {
         social.commentSummaries[post.contentID] ?? entry?.commentSummary
+    }
+
+    @ViewBuilder private func geotag(_ location: RiderPostLocation) -> some View {
+        if let spotNavigation, let spot = location.spot(in: spotNavigation.catalogue) {
+            Button { spotNavigation.open(spot) } label: {
+                HStack(spacing: 5) {
+                    Label(location.name, systemImage: "mappin")
+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).accessibilityHidden(true)
+                }
+                .font(.caption.weight(.semibold)).foregroundStyle(RiderTheme.accent)
+                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Открывает карточку во вкладке «Спот»")
+        } else {
+            Label(location.name, systemImage: "mappin").font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     private var following: Bool {
@@ -1770,9 +1778,7 @@ struct RiderFeedCard: View {
                         .buttonStyle(.plain).accessibilityLabel("Открыть пост \(author)")
                 }
             }
-            if let location = post.location {
-                Label(location.name, systemImage: "mappin").font(.caption).foregroundStyle(.secondary)
-            }
+            if let location = post.location { geotag(location) }
 
             if post.publicationSection == .journal { caption }
             if post.equipment != nil {

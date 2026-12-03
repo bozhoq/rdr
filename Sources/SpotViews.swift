@@ -112,9 +112,7 @@ struct SpotsView: View {
 
     private func spotRow(_ spot: RiderSpot, showArea: Bool = false, showsWindWindow: Bool = false,
                          forecasts: [(RiderSpot, SpotForecast)]? = nil) -> some View {
-        NavigationLink {
-            SpotDetailView(recorder: recorder, original: spot, goToRecording: goToRecording)
-        } label: {
+        NavigationLink(value: RiderSpotDestination(spot: spot)) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(spot.name)
                 if showArea && !spot.areaLabel.isEmpty {
@@ -626,14 +624,18 @@ private struct SpotBrowser: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
 
-private struct SpotDetailView: View {
+struct SpotDetailView: View {
     @ObservedObject var recorder: SessionRecorder
     let original: RiderSpot
     let goToRecording: () -> Void
     @State private var editing = false
 
-    private var spot: RiderSpot { recorder.spots.first(where: { $0.id == original.id }) ?? original }
-    private var sessions: [SessionSummary] { recorder.history.filter { spot.matches($0.setup) } }
+    private var savedSpot: RiderSpot? { recorder.spots.first { $0.id == original.id } }
+    private var spot: RiderSpot { savedSpot ?? original }
+    private var sessions: [SessionSummary] {
+        guard let savedSpot else { return [] }
+        return recorder.history.filter { savedSpot.matches($0.setup) }
+    }
 
     var body: some View {
         ScrollView {
@@ -646,8 +648,10 @@ private struct SpotDetailView: View {
                         RiderWindDirectionResults(rides: RiderPublicRide.summaries(in: sessions))
                     }.lagoonCard()
                 }
-                SpotWeather(spot: spot, editShore: { editing = true })
-                SpotGallery(spotID: spot.id, relatedIDs: (spot.accessPoints ?? []).map(\.id).filter { $0 != spot.id })
+                SpotWeather(spot: spot, editShore: savedSpot == nil ? nil : { editing = true })
+                if savedSpot != nil {
+                    SpotGallery(spotID: spot.id, relatedIDs: (spot.accessPoints ?? []).map(\.id).filter { $0 != spot.id })
+                }
                 if let points = spot.accessPoints {
                     DisclosureGroup("Точки на споте") {
                         ForEach(points) { point in
@@ -666,7 +670,7 @@ private struct SpotDetailView: View {
                         Text(notes).textSelection(.enabled)
                     }.lagoonCard()
                 }
-                sessionActivity
+                if savedSpot != nil { sessionActivity }
             }.padding(20)
         }
         .background(RiderTheme.canvas.ignoresSafeArea())
@@ -675,10 +679,12 @@ private struct SpotDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button { recorder.toggleFavorite(spot) } label: {
-                    Image(systemName: recorder.favoriteSpots.contains(spot.id) ? "star.fill" : "star")
-                }.accessibilityLabel(recorder.favoriteSpots.contains(spot.id) ? "Убрать из избранного" : "В избранное")
-                Button("Изменить") { editing = true }
+                if savedSpot != nil {
+                    Button { recorder.toggleFavorite(spot) } label: {
+                        Image(systemName: recorder.favoriteSpots.contains(spot.id) ? "star.fill" : "star")
+                    }.accessibilityLabel(recorder.favoriteSpots.contains(spot.id) ? "Убрать из избранного" : "В избранное")
+                    Button("Изменить") { editing = true }
+                }
             }
         }
         .sheet(isPresented: $editing) { SpotEditor(original: spot, save: recorder.saveSpot) }
@@ -698,12 +704,14 @@ private struct SpotDetailView: View {
             }
             SpotRouteButton(spot: spot, fullWidth: true)
                 .buttonStyle(.borderedProminent).tint(RiderTheme.action)
-            Button {
-                recorder.chooseSpot(spot)
-                goToRecording()
-            } label: {
-                Text("Выбрать для записи").frame(maxWidth: .infinity)
-            }.buttonStyle(.bordered).tint(RiderTheme.accent).disabled(recorder.live != nil)
+            if savedSpot != nil {
+                Button {
+                    recorder.chooseSpot(spot)
+                    goToRecording()
+                } label: {
+                    Text("Выбрать для записи").frame(maxWidth: .infinity)
+                }.buttonStyle(.bordered).tint(RiderTheme.accent).disabled(recorder.live != nil)
+            }
         }.lagoonCard()
     }
 
@@ -1425,7 +1433,7 @@ private struct RiderForecastAreaSheet: View {
 
 private struct SpotWeather: View {
     let spot: RiderSpot
-    let editShore: () -> Void
+    let editShore: (() -> Void)?
     @State private var forecast: SpotForecast?
     @State private var failed = false
     @State private var retry = 0
@@ -1433,7 +1441,7 @@ private struct SpotWeather: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             Text("Прогноз ветра").font(.headline)
-            if spot.waterBearing == nil {
+            if spot.waterBearing == nil, let editShore {
                 Button("Указать направление к воде", action: editShore).font(.caption)
             }
             if let forecast {

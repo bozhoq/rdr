@@ -166,6 +166,7 @@ struct RiderAlertSettings: View {
 
 struct RiderSocialAlerts: ViewModifier {
     @Environment(\.scenePhase) private var phase
+    @Environment(\.riderPostSpotNavigation) private var spotNavigation
     @EnvironmentObject private var social: RiderSocialStore
     @State private var latest: Int?
     @State private var banner: Alert?
@@ -195,6 +196,12 @@ struct RiderSocialAlerts: ViewModifier {
                 Group { if opened == "message" { RiderInboxView() } else { RiderNotificationsView() } }
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { showDestination = false } } }
             }
+            .environment(\.riderPostSpotNavigation, spotNavigation.map { navigation in
+                RiderPostSpotNavigation(catalogue: navigation.catalogue) { spot in
+                    showDestination = false
+                    navigation.open(spot)
+                }
+            })
         }
         .sheet(isPresented: $showDrill) {
             VStack(spacing: 18) {
