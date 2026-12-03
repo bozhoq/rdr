@@ -9,6 +9,7 @@ import UIKit
 
 struct SpotsView: View {
     @ObservedObject var recorder: SessionRecorder
+    let resetRequest: Int
     let goToRecording: () -> Void
     @State private var adding = false
     @State private var pendingDelete: RiderSpot?
@@ -16,6 +17,7 @@ struct SpotsView: View {
     @State private var forecastRefresh = 0
     @State private var query = ""
     @State private var catalogue = SpotCatalogueNavigation()
+    @State private var handledResetRequest = 0
 
     private struct FavoriteForecasts {
         let target: [RiderSpot]
@@ -63,6 +65,16 @@ struct SpotsView: View {
         .background(RiderTheme.canvas.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
         .refreshable { await MainActor.run { forecastRefresh += 1 } }
+        .task(id: resetRequest) {
+            guard handledResetRequest != resetRequest else { return }
+            // Let TabView complete a possible pop before replacing the catalogue's local list.
+            do { try await Task.sleep(for: .milliseconds(350)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            handledResetRequest = resetRequest
+            query = ""
+            catalogue.reset()
+        }
         .task(id: request) {
             guard !request.spots.isEmpty else { favoriteForecasts = nil; return }
             let forecasts = await SpotForecast.fetchAvailable(for: request.spots)
@@ -240,6 +252,12 @@ private enum SpotCataloguePage: Hashable {
 private struct SpotCatalogueNavigation {
     private(set) var page = SpotCataloguePage.countries
     private(set) var forward = true
+
+    mutating func reset() {
+        guard page != .countries else { return }
+        forward = false
+        page = .countries
+    }
 
     mutating func move(to target: SpotCataloguePage) {
         guard target == page.parent || target.parent == page else { return }
