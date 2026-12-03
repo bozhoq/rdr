@@ -361,6 +361,19 @@ import FoundationXML
         check(StarterSpots.merge(saved: [spot], catalogue: grouped).first?.region == "Регион" &&
               StarterSpots.merge(saved: [spot], catalogue: grouped).first?.name == spot.name,
               "Attach catalogue hierarchy to saved ID while keeping user edits")
+        if let domestic = grouped.first,
+           var international = RiderSpot(name: "Фанранг", latitude: "11.58", longitude: "109.04") {
+            international.region = domestic.region
+            international.countryCode = "VN"
+            international.internationalName = "Phan Rang"
+            let catalogue = RiderSpotCatalogue([international, spot, domestic])
+            let russian = catalogue.countries.first { $0.id == "RU" }
+            let vietnamese = catalogue.countries.first { $0.id == "VN" }
+            check(catalogue.personal.map(\.id) == [spot.id] && russian?.regions.first?.spots.map(\.id) == [domestic.id] &&
+                  vietnamese?.regions.first?.spots.map(\.id) == [international.id], "Separate personal spots and same-named regions by country")
+            check(international.matchesSearch("Phan Rang") && international.matchesSearch("Вьетнам"),
+                  "Spot search uses international names and country")
+        }
         check(BoardCatalog.brands.contains { $0.matches("Молоков") && $0.models.contains { $0.name == "Splash" } },
               "Find Russian board makers by Cyrillic spelling")
         var setupWithSpot = SessionSetup(sport: .kite)

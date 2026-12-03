@@ -206,6 +206,7 @@ private struct RiderStoryComposer: View {
                 TextField("Подпись", text: $caption, axis: .vertical).focused($typing).lineLimit(2...4)
                     .onChange(of: caption) { _, value in caption = String(value.prefix(250)) }
                 RiderMentionSuggestions.forText($caption, editing: typing, limit: 250)
+                if typing { RiderQuickEmojiStrip.composer($caption, limit: 250) }
                 if loading || publishing { ProgressView() }
                 if let error { Text(error).foregroundStyle(.red) }
             }
@@ -580,6 +581,7 @@ private struct RiderStorySlide: View {
                         .font(.caption).foregroundStyle(.white.opacity(0.8))
                 }
                 RiderMentionSuggestions.forText($draft, editing: typing, limit: 1000)
+                if typing && !sending { RiderQuickEmojiStrip.composer($draft, limit: 1000) }
                 HStack(spacing: 4) {
                     TextField("Ответить...", text: $draft)
                         .focused($typing)

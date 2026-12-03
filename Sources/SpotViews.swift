@@ -200,42 +200,68 @@ private struct ForecastWindPill: View {
     }
 }
 
+private struct SpotCountryRows<Destination: View>: View {
+    let catalogue: RiderSpotCatalogue
+    @ViewBuilder let destination: (RiderSpotCatalogue.Country) -> Destination
+
+    var body: some View {
+        ForEach(catalogue.countries) { country in
+            NavigationLink(country.name) { destination(country) }
+        }
+    }
+}
+
+private struct SpotStep<Rows: View>: View {
+    let title: String
+    @ViewBuilder let rows: () -> Rows
+
+    var body: some View {
+        List { rows() }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+    }
+}
+
 private struct SpotGroups<Row: View>: View {
     let spots: [RiderSpot]
     var add: (() -> Void)? = nil
     @ViewBuilder let row: (RiderSpot) -> Row
 
     var body: some View {
-        let mine = spots.filter { $0.region == nil }
-        Section("Мои споты") {
-            if let add { Button(action: add) { Label("Добавить спот", systemImage: "plus") } }
-            if mine.isEmpty { Text("Пока нет личных спотов").foregroundStyle(.secondary) }
-            ForEach(mine) { row($0) }
-        }
-        let countries = Dictionary(grouping: spots.filter { $0.region != nil }, by: { $0.catalogueCountry ?? "RU" })
-        Section("Споты по странам") {
-            ForEach(countries.keys.sorted(by: { RiderSpot.countryName($0) < RiderSpot.countryName($1) }), id: \.self) { country in
-                DisclosureGroup(RiderSpot.countryName(country)) {
-                    regions(in: countries[country] ?? [])
-                }
+        let catalogue = RiderSpotCatalogue(spots)
+        if add != nil || !catalogue.personal.isEmpty {
+            Section("Мои споты") {
+                if let add { Button(action: add) { Label("Добавить спот", systemImage: "plus") } }
+                ForEach(catalogue.personal) { row($0) }
             }
-        }.listRowBackground(RiderTheme.surface)
+        }
+        if !catalogue.countries.isEmpty {
+            Section("Споты по странам") {
+                SpotCountryRows(catalogue: catalogue) { country in
+                    SpotStep(title: country.name) {
+                        ForEach(country.regions) { region in
+                            NavigationLink(region.id) { places(in: region) }
+                        }
+                    }
+                }
+            }.listRowBackground(RiderTheme.surface)
+        }
     }
 
-    private func regions(in country: [RiderSpot]) -> some View {
-        let regions = Dictionary(grouping: country, by: { $0.region ?? "" })
-        return ForEach(regions.keys.sorted(), id: \.self) { region in
-            DisclosureGroup(region) {
-                let places = regions[region] ?? []
-                ForEach(places.filter { $0.locality == nil }) { row($0) }
-                let areas = Dictionary(grouping: places.filter { $0.locality != nil }, by: { $0.locality ?? "" })
-                ForEach(areas.keys.sorted(), id: \.self) { area in
-                    let places = areas[area] ?? []
-                    if places.count == 1, let only = places.first, only.name.caseInsensitiveCompare(area) == .orderedSame {
-                        row(only)
-                    } else {
-                        DisclosureGroup(area) {
-                            ForEach(places) { spot in row(spot) }
+    private func places(in region: RiderSpotCatalogue.Region) -> some View {
+        let areas = Dictionary(grouping: region.spots.filter { $0.locality != nil }, by: { $0.locality ?? "" })
+        return SpotStep(title: region.id) {
+            ForEach(region.spots.filter { $0.locality == nil }) { row($0) }
+            ForEach(areas.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { area in
+                let spots = areas[area] ?? []
+                if spots.count == 1, let only = spots.first, only.name.caseInsensitiveCompare(area) == .orderedSame {
+                    row(only)
+                } else {
+                    NavigationLink(area) {
+                        SpotStep(title: area) {
+                            ForEach(spots) { row($0) }
                         }
                     }
                 }
@@ -244,56 +270,116 @@ private struct SpotGroups<Row: View>: View {
     }
 }
 
+struct RiderSpotSelection: View {
+    let spots: [RiderSpot]
+    var title = "Выбрать спот"
+    var selectedID: UUID? = nil
+    var resetTitle: String? = nil
+    var reset: (() -> Void)? = nil
+    var otherNames: [String] = []
+    var defaultName = ""
+    var allowsNewName = false
+    var chooseName: ((String) -> Void)? = nil
+    let choose: (RiderSpot) -> Void
+    @State private var search = ""
+    @State private var manual: String?
+
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        List {
+            if query.isEmpty {
+                if let resetTitle, let reset { Button(resetTitle, action: reset) }
+                SpotGroups(spots: spots) { spot in spotRow(spot) }
+                if let chooseName, !otherNames.isEmpty {
+                    Section("Другие споты") {
+                        ForEach(otherNames, id: \.self) { name in Button(name) { chooseName(name) } }
+                    }
+                }
+                if let chooseName, allowsNewName {
+                    Section {
+                        TextField("Название спота", text: Binding(get: { manual ?? defaultName }, set: { manual = $0 }))
+                        Button("Указать вручную") { chooseName(manual ?? defaultName) }
+                            .disabled((manual ?? defaultName).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            } else {
+                let matches = spots.filter { $0.matchesSearch(query) }
+                let nameMatches = otherNames.filter { $0.localizedStandardContains(query) }
+                Section("Результаты поиска") {
+                    ForEach(matches) { spot in spotRow(spot, showArea: true) }
+                    if let chooseName {
+                        ForEach(nameMatches, id: \.self) { name in Button(name) { chooseName(name) } }
+                    }
+                    if matches.isEmpty && nameMatches.isEmpty {
+                        Text("Споты не найдены").foregroundStyle(.secondary)
+                    }
+                    if let chooseName, allowsNewName && !matches.contains(where: { $0.matchesName(query) }) {
+                        Button("Указать «\(query)» вручную") { chooseName(query) }
+                    }
+                }
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Спот, регион или страна")
+    }
+
+    private func spotRow(_ spot: RiderSpot, showArea: Bool = false) -> some View {
+        Button { choose(spot) } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(spot.name)
+                    if showArea && !spot.areaLabel.isEmpty {
+                        Text(spot.areaLabel).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                if spot.id == selectedID {
+                    Image(systemName: "checkmark").accessibilityHidden(true)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(spot.id == selectedID ? .isSelected : [])
+    }
+}
+
+struct RiderSpotFilterSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let spots: [RiderSpot]
+    @Binding var selection: UUID?
+
+    var body: some View {
+        NavigationStack {
+            RiderSpotSelection(spots: spots, selectedID: selection, resetTitle: "Все споты",
+                               reset: { selection = nil; dismiss() }) { spot in
+                selection = spot.id
+                dismiss()
+            }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } } }
+        }
+        .tint(RiderTheme.accent)
+    }
+}
+
 struct SpotChoice: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var setup: SessionSetup
     let spots: [RiderSpot]
     var recent: [String] = []
-    @State private var manual: String?
-    @State private var search = ""
-    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    private var matches: [RiderSpot] {
-        spots.filter { $0.matchesSearch(query) }
-    }
 
     var body: some View {
         NavigationStack {
-            Form {
-                if query.isEmpty {
-                    SpotGroups(spots: spots) { spot in
-                        Button(spot.name) { setup.selectSpot(spot); dismiss() }
-                    }
-                } else {
-                    Section("Найденные споты") {
-                        ForEach(matches) { spot in
-                            Button { setup.selectSpot(spot); dismiss() } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(spot.name)
-                                    if !spot.areaLabel.isEmpty { Text(spot.areaLabel).font(.caption).foregroundStyle(.secondary) }
-                                }
-                            }
-                        }
-                        if matches.isEmpty { Text("Споты не найдены").foregroundStyle(.secondary) }
-                        Button("Указать «\(query)» вручную") { saveName(query) }
-                    }
-                }
-                let recentNames = recent.filter { candidate in !spots.contains { $0.matchesName(candidate) } }
-                if query.isEmpty && !recentNames.isEmpty {
-                    Section("Недавние") {
-                        ForEach(recentNames, id: \.self) { name in Button(name) { saveName(name) } }
-                    }
-                }
-                if query.isEmpty {
-                    Section {
-                        TextField("Название спота", text: Binding(get: { manual ?? setup.spot }, set: { manual = $0 }))
-                        Button("Указать название") { saveName(manual ?? setup.spot) }
-                    }
-                }
+            RiderSpotSelection(spots: spots, selectedID: setup.spotID,
+                               resetTitle: setup.spot.isEmpty ? nil : "Без спота",
+                               reset: { setup.setSpotName(""); dismiss() },
+                               otherNames: recent.filter { name in !spots.contains { $0.matchesName(name) } },
+                               defaultName: setup.spot, allowsNewName: true, chooseName: saveName) { spot in
+                setup.selectSpot(spot)
+                dismiss()
             }
-            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Найти спот")
-            .navigationTitle("Выбрать спот")
-            .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } } }
         }
         .tint(RiderTheme.accent)
@@ -630,8 +716,10 @@ private struct BestSpotsToday: View {
     @State private var radiusOrigin: CLLocation?
     @State private var editingRadius = false
     @State private var radiusDraft = ""
-    @State private var country = ""
-    @State private var region = ""
+    @AppStorage("rider.bestSpotCountry") private var country = ""
+    @AppStorage("rider.bestSpotRegion") private var region = ""
+    @State private var choosingArea = false
+    @State private var acceptsLocationSuggestion = true
     @State private var revision = 0
     @State private var completed: SearchResult?
     @State private var expandedWindows: Set<SpotForecast.Window> = []
@@ -677,7 +765,7 @@ private struct BestSpotsToday: View {
             guard recorder.locationAuthorized, let fix = radiusOrigin else { return nil }
             return .radius(radius, latitude: fix.coordinate.latitude, longitude: fix.coordinate.longitude)
         }
-        return region.isEmpty || activeCountry.isEmpty ? nil : .region(country: activeCountry, name: region)
+        return regions.contains(region) ? .region(country: activeCountry, name: region) : nil
     }
 
     private var countries: [String] {
@@ -695,6 +783,13 @@ private struct BestSpotsToday: View {
     var body: some View {
         TimelineView(.everyMinute) { context in
             rankingList(now: context.date)
+        }
+        .sheet(isPresented: $choosingArea) {
+            RiderForecastAreaSheet(catalogue: RiderSpotCatalogue(recorder.spots),
+                                   selectedCountry: activeCountry, selectedRegion: region) { code, name in
+                country = code
+                region = name
+            }
         }
     }
 
@@ -714,22 +809,31 @@ private struct BestSpotsToday: View {
             if let radius {
                 LabeledContent("Радиус по прямой", value: radiusLabel(radius))
             } else {
-                Picker("Страна", selection: Binding(get: { activeCountry }, set: { selected in
-                    country = selected
-                    region = ""
-                })) {
-                    if countries.isEmpty { Text("Нет стран").tag("") }
-                    ForEach(countries, id: \.self) { Text(RiderSpot.countryName($0)).tag($0) }
+                Button {
+                    acceptsLocationSuggestion = false
+                    choosingArea = true
+                } label: {
+                    LabeledContent("Страна и регион") {
+                        VStack(alignment: .trailing, spacing: 3) {
+                            if !activeCountry.isEmpty { Text(RiderSpot.countryName(activeCountry)) }
+                            Text(regions.contains(region) ? region : "Выбрать регион")
+                                .font(.footnote).foregroundStyle(RiderTheme.accent)
+                        }.multilineTextAlignment(.trailing)
+                    }.contentShape(Rectangle())
                 }
-                Picker("Регион", selection: $region) {
-                    Text("Выберите регион").tag("")
-                    ForEach(regions, id: \.self) { Text($0).tag($0) }
-                }
+                .buttonStyle(.plain)
             }
             if search.area == nil {
                 if radius != nil { locationRow(forRadius: true) }
                 else if recorder.locating { ProgressView("Определяем регион") }
-                else { Button("Определить регион по GPS") { recorder.locateSpot() } }
+                else {
+                    Button("Определить регион по GPS") {
+                        acceptsLocationSuggestion = true
+                        country = ""
+                        region = ""
+                        recorder.locateSpot()
+                    }
+                }
             } else if let result {
                 if result.total == 0 {
                     Text(radius == nil ? "В этом регионе пока нет спотов." : "В этом радиусе нет спотов. Увеличьте радиус поиска.")
@@ -767,6 +871,7 @@ private struct BestSpotsToday: View {
                     Text("Прогноз получен для \(result.checked) из \(result.total) спотов").font(.footnote)
                 }
                 Button("Обновить прогноз") {
+                    if radius != nil, let fix = recorder.usableFix { radiusOrigin = fix }
                     revision += 1
                     if recorder.locationAuthorized && !recorder.locating { recorder.locateSpot() }
                 }
@@ -798,14 +903,14 @@ private struct BestSpotsToday: View {
         }
         .sheet(isPresented: $editingRadius) { radiusEditor }
         .onAppear {
-            if let fix = recorder.usableFix { radiusOrigin = fix }
+            if radiusOrigin == nil, let fix = recorder.usableFix { radiusOrigin = fix }
             if recorder.usableFix == nil && !recorder.locating &&
                 (radius != nil || region.isEmpty || recorder.locationAuthorized) {
                 recorder.locateSpot()
             }
         }
         .onChange(of: recorder.previewFix?.timestamp) {
-            if let fix = recorder.usableFix { radiusOrigin = fix }
+            if radiusOrigin == nil, let fix = recorder.usableFix { radiusOrigin = fix }
         }
         .onChange(of: recorder.locationAuthorized) {
             if !recorder.locationAuthorized { radiusOrigin = nil }
@@ -814,10 +919,13 @@ private struct BestSpotsToday: View {
             if let origin { await loadTravelTimes(origin: origin, spots: batch.spots) }
         }
         .task(id: recorder.previewFix?.timestamp) {
-            guard region.isEmpty, let fix = recorder.usableFix else { return }
+            guard radius == nil, acceptsLocationSuggestion, !choosingArea,
+                  !regions.contains(region), let fix = recorder.usableFix else { return }
             let chosenCountry = country
+            let chosenRegion = region
             let mark = try? await CLGeocoder().reverseGeocodeLocation(fix, preferredLocale: Locale(identifier: "ru_RU")).first
-            guard !Task.isCancelled, chosenCountry == country, region.isEmpty else { return }
+            guard !Task.isCancelled, acceptsLocationSuggestion, !choosingArea,
+                  chosenCountry == country, chosenRegion == region else { return }
             if chosenCountry.isEmpty, let code = mark?.isoCountryCode, countries.contains(code) { country = code }
             let names = [mark?.administrativeArea, mark?.locality].compactMap { $0?.lowercased() }
             if mark?.isoCountryCode == activeCountry,
@@ -1095,6 +1203,62 @@ private extension SpotForecast {
         let (data, response) = try await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 12))
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return try JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+private struct RiderForecastAreaSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let catalogue: RiderSpotCatalogue
+    let selectedCountry: String
+    let selectedRegion: String
+    let choose: (String, String) -> Void
+    @State private var search = ""
+
+    private var matchingCountries: [RiderSpotCatalogue.Country] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return catalogue.countries.filter { country in
+            query.isEmpty || country.name.localizedStandardContains(query)
+                || country.regions.contains { $0.id.localizedStandardContains(query) }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if search.isEmpty && !selectedRegion.isEmpty {
+                    Button("Сбросить выбор") { choose("", ""); dismiss() }
+                }
+                if matchingCountries.isEmpty {
+                    Text("Страны и регионы не найдены").foregroundStyle(.secondary)
+                }
+                ForEach(matchingCountries) { country in
+                    NavigationLink(country.name) { regions(in: country) }
+                }
+            }
+            .navigationTitle("Страна")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Страна или регион")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } } }
+        }.tint(RiderTheme.accent)
+    }
+
+    private func regions(in country: RiderSpotCatalogue.Country) -> some View {
+        SpotStep(title: country.name) {
+            ForEach(country.regions) { region in
+                let selected = selectedCountry == country.id && selectedRegion == region.id
+                Button {
+                    choose(country.id, region.id)
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text(region.id)
+                        Spacer()
+                        if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                    }.contentShape(Rectangle())
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
     }
 }
 

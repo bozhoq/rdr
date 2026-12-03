@@ -357,6 +357,12 @@ enum RiderCommunity {
         try await requestData("messages/\(peer)/\(message.uuidString.lowercased())/attachment", method: "GET", body: nil, timeout: 60)
     }
 
+    static func setMessageReaction(_ emoji: String?, for message: UUID, with peer: String) async throws -> [RiderMessageReaction] {
+        let path = "messages/\(peer)/\(message.uuidString.lowercased())/reaction"
+        if let emoji { return try await decode(path, method: "PUT", body: JSONEncoder().encode(["emoji": emoji])) }
+        return try await decode(path, method: "DELETE")
+    }
+
     static func sendMessage(to peer: String, id: UUID, text: String, post: UUID?,
                             attachment: RiderChatUpload? = nil) async throws -> [RiderMessage] {
         let body = try JSONEncoder().encode(MessageBody(text: text, postID: post, attachment: attachment))
@@ -377,6 +383,62 @@ enum RiderCommunity {
          kSecAttrAccount as String: endpoint.absoluteString]
     }
 
+    private static func savedCredentialQuery(_ endpoint: URL, profileID: String) -> [String: Any] {
+        var query = credentialQuery(endpoint)
+        query[kSecAttrService as String] = "RiderCommunitySavedAccount"
+        query[kSecAttrAccount as String] = endpoint.absoluteString + "#" + profileID
+        return query
+    }
+
+    private static func readCredential(_ query: [String: Any]) throws -> Data? {
+        var lookup = query
+        lookup[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(lookup as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else { throw URLError(.userAuthenticationRequired) }
+        return data
+    }
+
+    private static func writeCredential(_ data: Data, to query: [String: Any]) throws {
+        let update = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound else { throw URLError(.userAuthenticationRequired) }
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw URLError(.userAuthenticationRequired) }
+    }
+
+    static func rememberDeviceCredential(for profileID: String) throws {
+        guard let endpoint, let data = try readCredential(credentialQuery(endpoint)) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        try writeCredential(data, to: savedCredentialQuery(endpoint, profileID: profileID))
+    }
+
+    static func forgetDeviceCredential(for profileID: String) throws {
+        guard let endpoint else { return }
+        let status = SecItemDelete(savedCredentialQuery(endpoint, profileID: profileID) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw URLError(.userAuthenticationRequired) }
+    }
+
+    @MainActor static func resumeSavedAccount(_ profileID: String) async throws -> Registration {
+        guard let endpoint, let data = try readCredential(savedCredentialQuery(endpoint, profileID: profileID)),
+              let token = String(data: data, encoding: .utf8) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let response = try await requestData("registration", method: "GET", body: nil, credential: token)
+        let profile = try JSONDecoder().decode(Registration.self, from: response)
+        try Task.checkCancellation()
+        guard !profile.required, profile.verified == true, profile.profileID == profileID else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        try writeCredential(data, to: credentialQuery(endpoint))
+        return profile
+    }
+
     static func clearDeviceCredential() throws {
         guard let endpoint else { return }
         let result = SecItemDelete(credentialQuery(endpoint) as CFDictionary)
@@ -385,8 +447,29 @@ enum RiderCommunity {
         }
     }
 
-    private static func requestData(_ path: String, method: String, body: Data?, timeout: TimeInterval = 12) async throws -> Data {
+    private static func requestData(_ path: String, method: String, body: Data?, timeout: TimeInterval = 12,
+                                    credential: String? = nil) async throws -> Data {
         guard let base = endpoint else { throw URLError(.unsupportedURL) }
+        let token = try credential ?? activeCredential(for: base)
+        var req = URLRequest(url: base.appendingPathComponent(path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = method
+        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response) = try await networkSession.data(for: req)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode
+        if statusCode == 409 { throw Rejection.conflict }
+        if statusCode == 403 { throw Rejection.forbidden }
+        if statusCode == 404 && (path.hasPrefix("sos/") || (path.hasPrefix("stories/") && path.hasSuffix("/media"))) {
+            throw Rejection.notFound
+        }
+        guard statusCode == 200 else { throw URLError(.badServerResponse) }
+        return data
+    }
+
+    private static func activeCredential(for base: URL) throws -> String {
         let query = credentialQuery(base)
         var result: CFTypeRef?
         var lookup = query
@@ -412,22 +495,7 @@ enum RiderCommunity {
                 throw URLError(.userAuthenticationRequired)
             }
         }
-        var req = URLRequest(url: base.appendingPathComponent(path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
-        req.httpMethod = method
-        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        if let body {
-            req.httpBody = body
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        let (data, response) = try await networkSession.data(for: req)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode
-        if statusCode == 409 { throw Rejection.conflict }
-        if statusCode == 403 { throw Rejection.forbidden }
-        if statusCode == 404 && (path.hasPrefix("sos/") || (path.hasPrefix("stories/") && path.hasSuffix("/media"))) {
-            throw Rejection.notFound
-        }
-        guard statusCode == 200 else { throw URLError(.badServerResponse) }
-        return data
+        return token
     }
 }
 
@@ -437,6 +505,7 @@ struct RiderProfileView: View {
     @EnvironmentObject private var social: RiderSocialStore
     @ObservedObject var recorder: SessionRecorder
     var importOffline: (() -> Void)? = nil
+    @Binding var editRequested: Bool
     @AppStorage("rider.profileName") private var name = "Райдер"
     @AppStorage("rider.username") private var username = ""
     @AppStorage("rider.profileBio") private var bio = ""
@@ -602,6 +671,12 @@ struct RiderProfileView: View {
         .refreshable { await loadProfile() }
         .onChange(of: social.follows) { _, _ in Task { await loadProfile() } }
         .sheet(isPresented: $editing) { profileEditor }
+        .onChange(of: editRequested, initial: true) { _, requested in
+            if requested {
+                editRequested = false
+                openEditor()
+            }
+        }
         .task(id: picked) {
             guard let picked else { return }
             guard let data = try? await picked.loadTransferable(type: Data.self),
@@ -689,6 +764,11 @@ struct RiderProfileView: View {
                 if let profileError { Text(profileError).font(.footnote).foregroundStyle(.red) }
                 if RiderCommunity.usesLANTrust {
                     Section("Домашний сервер") { lanServerCheck }
+                }
+                if RiderCommunity.endpoint != nil {
+                    Section {
+                        RiderAccountExitButton(recorder: recorder, action: .signOut).disabled(savingProfile)
+                    }
                 }
             }
             .scrollContentBackground(.hidden)

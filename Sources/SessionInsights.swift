@@ -952,6 +952,37 @@ enum SpotRoadTravel {
     }
 }
 
+struct RiderSpotCatalogue {
+    struct Region: Identifiable {
+        let id: String
+        let spots: [RiderSpot]
+    }
+
+    struct Country: Identifiable {
+        let id: String
+        let regions: [Region]
+        var name: String { RiderSpot.countryName(id) }
+    }
+
+    let personal: [RiderSpot]
+    let countries: [Country]
+
+    init(_ spots: [RiderSpot]) {
+        let sorted = spots.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id.uuidString < $1.id.uuidString : order == .orderedAscending
+        }
+        personal = sorted.filter { $0.region == nil }
+        let grouped = Dictionary(grouping: sorted.filter { $0.region != nil }, by: { $0.catalogueCountry ?? "RU" })
+        countries = grouped.map { code, spots in
+            let regions = Dictionary(grouping: spots, by: { $0.region ?? "" })
+            let items = regions.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                .map { Region(id: $0, spots: regions[$0] ?? []) }
+            return Country(id: code, regions: items)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
+
 enum StarterSpots {
     static let infoKey = "RiderStarterSpots"
 

@@ -154,6 +154,13 @@ struct RiderChatUpload: Codable {
     }
 }
 
+struct RiderMessageReaction: Decodable, Identifiable {
+    let emoji: String
+    let count: Int
+    let mine: Bool
+    var id: String { emoji }
+}
+
 struct RiderMessage: Decodable, Identifiable {
     let id: UUID
     let mine: Bool
@@ -164,6 +171,7 @@ struct RiderMessage: Decodable, Identifiable {
     let attachment: RiderChatAttachment?
     var delivered: Bool?
     var read: Bool?
+    var reactions: [RiderMessageReaction]?
 }
 
 struct RiderUnread: Decodable, Equatable {
@@ -876,6 +884,49 @@ private struct RiderReactionList: View {
     }
 }
 
+struct RiderQuickEmojiStrip: View {
+    private static let choices = [("❤️", "Сердце"), ("😂", "Смех до слёз"), ("🎉", "Праздник"),
+                                  ("😢", "Грусть"), ("😮", "Удивление"), ("😅", "Смущённый смех"), ("😊", "Улыбка")]
+    var selected: String? = nil
+    let pick: (String) -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row(fill: true)
+            ScrollView(.horizontal) { row(fill: false) }.scrollIndicators(.hidden)
+        }
+        .padding(.horizontal, 4)
+        .background(RiderTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 13))
+    }
+
+    private func row(fill: Bool) -> some View {
+        HStack(spacing: 1) {
+            ForEach(Self.choices.indices, id: \.self) { index in
+                let (emoji, title) = Self.choices[index]
+                Button { pick(emoji) } label: {
+                    Text(emoji)
+                        .font(.title3)
+                        .frame(minWidth: 40, maxWidth: fill ? .infinity : nil, minHeight: 44)
+                        .background {
+                            if selected == emoji { Capsule().fill(RiderTheme.accent.opacity(0.22)) }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityAddTraits(selected == emoji ? .isSelected : [])
+            }
+        }
+    }
+
+    static func composer(_ draft: Binding<String>, limit: Int) -> Self {
+        Self { emoji in
+            let updated = draft.wrappedValue + emoji
+            if updated.unicodeScalars.count <= limit { draft.wrappedValue = updated }
+        }
+    }
+}
+
 private struct RiderCommentsView: View {
     @EnvironmentObject private var social: RiderSocialStore
     @Environment(\.dismiss) private var dismiss
@@ -962,6 +1013,7 @@ private struct RiderCommentsView: View {
                 }.disabled(sending)
             }
             RiderMentionSuggestions.forText($draft, editing: composing, limit: 500)
+            if composing && !sending { RiderQuickEmojiStrip.composer($draft, limit: 500) }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Написать комментарий", text: $draft, axis: .vertical)
                     .focused($composing).disabled(sending)
@@ -1203,6 +1255,7 @@ struct RiderPostComposer: View {
                     .focused($captionFocused).lineLimit(3...7)
                     .onChange(of: caption) { _, value in if value.count > 800 { caption = String(value.prefix(800)) } }
                 RiderMentionSuggestions.forText($caption, editing: captionFocused, limit: 800)
+                if captionFocused { RiderQuickEmojiStrip.composer($caption, limit: 800) }
                 if photo == nil && section == .gallery && !trimmed.isEmpty {
                     Text("Пост с одним текстом появится на стене. Упоминание начинается с @юзернейма.").font(.footnote).foregroundStyle(.secondary)
                 }
@@ -1370,27 +1423,23 @@ private struct RiderPostLocationChoice: View {
     @Environment(\.dismiss) private var dismiss
     let spots: [RiderSpot]
     @Binding var selection: RiderPostLocation?
-    @State private var search = ""
 
     var body: some View {
-        List {
-            Button("Без геометки") { selection = nil; dismiss() }
-            let name = String(search.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))
-            if !name.isEmpty {
-                Button("Указать «\(name)»") {
-                    selection = RiderPostLocation(name: name, latitude: nil, longitude: nil)
-                    dismiss()
-                }
+        RiderSpotSelection(spots: spots, title: "Геометка",
+                           selectedID: spots.first { $0.name == selection?.name }?.id,
+                           resetTitle: "Без геометки", reset: { selection = nil; dismiss() },
+                           allowsNewName: true, chooseName: { name in
+            let cleaned = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))
+            if let spot = spots.first(where: { $0.matchesName(cleaned) }) {
+                selection = RiderPostLocation(name: spot.name, latitude: spot.latitude, longitude: spot.longitude)
+            } else {
+                selection = RiderPostLocation(name: cleaned, latitude: nil, longitude: nil)
             }
-            ForEach(spots.filter { $0.matchesSearch(name) }) { spot in
-                Button(spot.name) {
-                    selection = RiderPostLocation(name: spot.name, latitude: spot.latitude, longitude: spot.longitude)
-                    dismiss()
-                }
-            }
+            dismiss()
+        }) { spot in
+            selection = RiderPostLocation(name: spot.name, latitude: spot.latitude, longitude: spot.longitude)
+            dismiss()
         }
-        .navigationTitle("Геометка")
-        .searchable(text: $search, prompt: "Спот или место")
     }
 }
 
@@ -2272,6 +2321,9 @@ struct RiderThreadView: View {
     @State private var conversation: RiderPerson?
     @State private var messages: [RiderMessage]?
     @State private var messageRevision = 0
+    @State private var reactionTarget: RiderMessage?
+    @State private var savingReaction = false
+    @State private var reactionNotice: String?
     @State private var visible = false
     @State private var sendingAt: Date?
     @State private var draft = ""
@@ -2347,6 +2399,26 @@ struct RiderThreadView: View {
             Button("Убрать из очереди", role: .destructive) { discardPending() }
         } message: {
             Text("Если сервер успел принять сообщение, оно останется в переписке.")
+        }
+        .sheet(item: $reactionTarget) { message in
+            let selected = messages?.first(where: { $0.id == message.id })?.reactions?.first(where: \.mine)?.emoji
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Реакция на сообщение").font(.subheadline.weight(.semibold))
+                RiderQuickEmojiStrip(selected: selected) { emoji in
+                    reactionTarget = nil
+                    changeReaction(on: message.id, to: selected == emoji ? nil : emoji)
+                }
+            }
+            .padding(16)
+            .presentationDetents([.height(118)])
+            .presentationDragIndicator(.visible)
+        }
+        .alert("Реакции", isPresented: Binding(
+            get: { reactionNotice != nil }, set: { if !$0 { reactionNotice = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(reactionNotice ?? "")
         }
         .onDisappear {
             visible = false
@@ -2466,6 +2538,9 @@ struct RiderThreadView: View {
                 }
             }
             RiderMentionSuggestions.forText($draft, editing: composingText, limit: 1000)
+            if composingText && !sending && pending == nil && recorder.beganAt == nil {
+                RiderQuickEmojiStrip.composer($draft, limit: 1000)
+            }
             HStack(alignment: .center, spacing: 8) {
                 if recorder.beganAt != nil {
                     RiderRecordingStatus(recorder: recorder)
@@ -2475,7 +2550,7 @@ struct RiderThreadView: View {
                 }
                 if text.isEmpty && attachment == nil {
                     RiderChatCapture(recorder: recorder, event: recordEvent)
-                        .disabled(sending || preparingAttachment)
+                        .disabled(sending || savingReaction || preparingAttachment)
                 } else if pending == nil {
                     Button(action: send) {
                         Image(systemName: "arrow.up").font(.body.bold())
@@ -2484,7 +2559,7 @@ struct RiderThreadView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .accessibilityLabel("Отправить")
-                    .disabled(sending || preparingAttachment || recorder.busy)
+                    .disabled(sending || savingReaction || preparingAttachment || recorder.busy)
                 }
             }
         }
@@ -2567,10 +2642,58 @@ struct RiderThreadView: View {
                 RiderPostDate(date: Date(timeIntervalSince1970: message.createdAt))
                 if message.mine { receipt(delivered: message.delivered == true, read: message.read == true) }
             }
+            if let reactions = message.reactions, !reactions.isEmpty {
+                HStack(spacing: 5) {
+                    ForEach(reactions) { reaction in
+                        Button {
+                            changeReaction(on: message.id, to: reaction.mine ? nil : reaction.emoji)
+                        } label: {
+                            Text("\(reaction.emoji) \(reaction.count)")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8).frame(minHeight: 30)
+                                .background(RiderTheme.accent.opacity(reaction.mine ? 0.26 : 0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sending || savingReaction)
+                        .accessibilityAddTraits(reaction.mine ? .isSelected : [])
+                    }
+                }
+            }
         }
         .padding(10)
         .background { chatStyle.bubble(mine: message.mine) }
+        .contentShape(Rectangle())
+        .onLongPressGesture { showReactions(for: message) }
+        .accessibilityAction(named: Text("Выбрать реакцию")) { showReactions(for: message) }
         .frame(maxWidth: .infinity, alignment: message.mine ? .trailing : .leading)
+    }
+
+    private func showReactions(for message: RiderMessage) {
+        guard !savingReaction, !sending, recorder.beganAt == nil else { return }
+        guard message.reactions != nil else {
+            reactionNotice = "Для реакций нужно обновить сервер Rider."
+            return
+        }
+        composingText = false
+        reactionTarget = message
+    }
+
+    private func changeReaction(on id: UUID, to emoji: String?) {
+        guard !savingReaction, !sending else { return }
+        savingReaction = true
+        messageRevision += 1
+        Task { @MainActor in
+            defer {
+                messageRevision += 1
+                savingReaction = false
+            }
+            do {
+                let reactions = try await RiderCommunity.setMessageReaction(emoji, for: id, with: peer.id)
+                if let index = messages?.firstIndex(where: { $0.id == id }) { messages?[index].reactions = reactions }
+            } catch {
+                if visible { reactionNotice = "Не удалось изменить реакцию. Проверь подключение к Rider." }
+            }
+        }
     }
 
     private func receipt(delivered: Bool, read: Bool) -> some View {
@@ -2584,7 +2707,7 @@ struct RiderThreadView: View {
     }
 
     @MainActor private func load() async {
-        guard !sending else { return }
+        guard !sending, !savingReaction else { return }
         let revision = messageRevision
         do {
             let result = try await RiderCommunity.messages(with: peer.id)
@@ -2608,7 +2731,7 @@ struct RiderThreadView: View {
         let body = pending?.text ?? text
         let upload = pending?.attachment ?? attachment
         let id = pending?.id ?? draftID
-        guard !sending, !preparingAttachment, !body.isEmpty || upload != nil else { return }
+        guard !sending, !savingReaction, !preparingAttachment, !body.isEmpty || upload != nil else { return }
         let file = pendingFile
         if let upload, pending == nil {
             guard let file else {
@@ -2913,7 +3036,7 @@ struct RiderTopsView: View {
         .toolbar(.hidden, for: .navigationBar)
         .scrollContentBackground(.hidden).background(RiderTheme.canvas)
         .sheet(isPresented: $choosingSpot) {
-            RiderTopSpotPicker(spots: recorder.spots, selection: $spotID)
+            RiderSpotFilterSheet(spots: recorder.spots, selection: $spotID)
         }
         .task(id: RequestKey(filter: filter, revision: social.statisticsSynced)) { await load(filter) }
         .refreshable { await load(filter) }
@@ -3150,56 +3273,5 @@ struct EquipmentGlyph: Shape {
             shape.addLine(to: point(0.54, 0.51))
         }
         return shape
-    }
-}
-
-private struct RiderTopSpotPicker: View {
-    @Environment(\.dismiss) private var dismiss
-    let spots: [RiderSpot]
-    @Binding var selection: UUID?
-    @State private var search = ""
-
-    private var matchingSpots: [RiderSpot] {
-        let locale = Locale(identifier: "ru_RU")
-        let query = search.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
-        let terms = query.split(whereSeparator: \.isWhitespace)
-        return spots.filter { spot in
-            let labels: [String?] = [spot.name, spot.locality, spot.region]
-            let combined = (labels.compactMap { $0 } + (spot.accessPoints ?? []).map(\.name)).joined(separator: " ")
-                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
-            return terms.allSatisfy { combined.contains($0) }
-        }.sorted {
-            let order = $0.name.compare($1.name, options: [.caseInsensitive, .diacriticInsensitive, .numeric], locale: locale)
-            if order == .orderedSame { return $0.id.uuidString < $1.id.uuidString }
-            return order == .orderedAscending
-        }
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button("Все споты") { selection = nil; dismiss() }
-                }
-                if matchingSpots.isEmpty {
-                    Text("Споты не найдены").foregroundStyle(.secondary)
-                }
-                ForEach(matchingSpots) { spot in
-                    Button {
-                        selection = spot.id
-                        dismiss()
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(spot.name)
-                            if let region = spot.region {
-                                Text(region).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Выбрать спот")
-            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Название спота")
-        }
     }
 }

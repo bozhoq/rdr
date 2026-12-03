@@ -17,6 +17,32 @@ extension EnvironmentValues {
 }
 
 enum RiderLocalAccount {
+    struct SavedAccount: Codable, Identifiable {
+        let id: String
+        let name: String
+        let username: String?
+    }
+
+    private static let savedAccountsKey = "rider.savedAccounts"
+
+    static var savedAccounts: [SavedAccount] {
+        guard let data = UserDefaults.standard.data(forKey: savedAccountsKey) else { return [] }
+        return (try? JSONDecoder().decode([SavedAccount].self, from: data)) ?? []
+    }
+
+    static func remember(_ profile: RiderCommunity.Registration, id: String) throws {
+        try RiderCommunity.rememberDeviceCredential(for: id)
+        let account = SavedAccount(id: id, name: profile.name ?? "Райдер", username: profile.username)
+        let accounts = [account] + savedAccounts.filter { $0.id != id }
+        UserDefaults.standard.set(try JSONEncoder().encode(accounts), forKey: savedAccountsKey)
+    }
+
+    static func forget(_ id: String) throws {
+        try RiderCommunity.forgetDeviceCredential(for: id)
+        let accounts = savedAccounts.filter { $0.id != id }
+        UserDefaults.standard.set(try JSONEncoder().encode(accounts), forKey: savedAccountsKey)
+    }
+
     static let offlineSessions = URL.applicationSupportDirectory
         .appendingPathComponent("RiderOfflineSessions", isDirectory: true)
 
@@ -314,6 +340,9 @@ private struct Tabs: View {
     @AppStorage("rider.profilePhoto") private var profilePhoto = Data()
     @State private var tabAvatar: UIImage?
     @State private var riderPath: [RiderDestination] = []
+    @State private var showingAccountMenu = false
+    @State private var editAfterAccountMenu = false
+    @State private var editProfileRequested = false
     @StateObject private var social = RiderSocialStore()
 
     init(recorder: SessionRecorder, startupProfileSetup: Bool, invitedRider: Binding<String?>, importOffline: (() -> Void)?) {
@@ -437,7 +466,8 @@ private struct Tabs: View {
                 .tag(Tab.tops)
 
             NavigationStack(path: $riderPath) {
-                RiderProfileView(startsInEditor: startupProfileSetup, recorder: recorder, importOffline: importOffline)
+                RiderProfileView(startsInEditor: startupProfileSetup, recorder: recorder,
+                                 importOffline: importOffline, editRequested: $editProfileRequested)
                     .navigationDestination(for: RiderDestination.self) { destination in
                         switch destination {
                         case .statistics: PersonalStatsView(recorder: recorder)
@@ -460,6 +490,38 @@ private struct Tabs: View {
             .badge(social.unread.messages + social.unread.activity)
             .tag(Tab.rider)
 
+        }
+        .background {
+            RiderTabLongPress {
+                if recorder.live == nil { showingAccountMenu = true }
+            }
+        }
+        .sheet(isPresented: $showingAccountMenu, onDismiss: {
+            if editAfterAccountMenu {
+                editAfterAccountMenu = false
+                riderPath = []
+                selectedTab = .rider
+                editProfileRequested = true
+            }
+        }) {
+            NavigationStack {
+                List {
+                    Button {
+                        editAfterAccountMenu = true
+                        showingAccountMenu = false
+                    } label: {
+                        Label("Редактировать профиль", systemImage: "person.crop.circle.badge.pencil")
+                    }
+                    if RiderCommunity.endpoint != nil {
+                        RiderAccountExitButton(recorder: recorder, action: .switchAccount)
+                        RiderAccountExitButton(recorder: recorder, action: .signOut)
+                    }
+                }
+                .navigationTitle("Райдер")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
         }
         .onChange(of: profilePhoto, initial: true) { _, data in
             tabAvatar = Self.avatarIcon(data)
@@ -490,6 +552,57 @@ private struct Tabs: View {
             Button("Понятно", role: .cancel) {}
         } message: {
             Text(recorder.errorMessage ?? "")
+        }
+    }
+}
+
+private struct RiderTabLongPress: UIViewRepresentable {
+    let action: () -> Void
+
+    func makeUIView(context: Context) -> Host { Host() }
+    func updateUIView(_ view: Host, context: Context) { view.action = action }
+    static func dismantleUIView(_ view: Host, coordinator: ()) { view.detach() }
+
+    final class Host: UIView, UIGestureRecognizerDelegate {
+        var action: (() -> Void)?
+        private weak var attachedWindow: UIWindow?
+        private lazy var press = UILongPressGestureRecognizer(target: self, action: #selector(handle))
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if attachedWindow === window { return }
+            detach()
+            guard let window else { return }
+            isUserInteractionEnabled = false
+            press.delegate = self
+            window.addGestureRecognizer(press)
+            attachedWindow = window
+        }
+
+        func detach() {
+            attachedWindow?.removeGestureRecognizer(press)
+            attachedWindow = nil
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var ancestor = touch.view
+            var label: String?
+            while let view = ancestor {
+                if let bar = view as? UITabBar, let items = bar.items, !items.isEmpty {
+                    if let label, items.contains(where: { $0.title == label }) { return items.last?.title == label }
+                    let area = bar.safeAreaLayoutGuide.layoutFrame
+                    let point = touch.location(in: bar)
+                    return area.width > 0 && point.x >= area.maxX - area.width / CGFloat(items.count)
+                        && point.x <= area.maxX
+                }
+                if view.isAccessibilityElement, let name = view.accessibilityLabel { label = name }
+                ancestor = view.superview
+            }
+            return false
+        }
+
+        @objc private func handle() {
+            if press.state == .began { action?() }
         }
     }
 }
@@ -1265,6 +1378,8 @@ private struct PersonalStatsView: View {
 
     @State private var spotFilter: UUID?
 
+    @State private var choosingSpotFilter = false
+
 
 
     private var filtered: [SessionSummary] {
@@ -1471,12 +1586,10 @@ private struct PersonalStatsView: View {
 
                     if !recorder.spots.isEmpty {
 
-                        Picker("Спот", selection: $spotFilter) {
-
-                            Text("Все споты").tag(nil as UUID?)
-
-                            ForEach(recorder.spots) { spot in Text(spot.name).tag(Optional(spot.id)) }
-
+                        Button {
+                            choosingSpotFilter = true
+                        } label: {
+                            Label(recorder.spots.first { $0.id == spotFilter }?.name ?? "Выбрать спот", systemImage: "mappin.and.ellipse")
                         }
 
                     }
@@ -1495,6 +1608,10 @@ private struct PersonalStatsView: View {
 
             if newFilter?.supportsKiteStyle == false { styleFilter = nil }
 
+        }
+
+        .sheet(isPresented: $choosingSpotFilter) {
+            RiderSpotFilterSheet(spots: recorder.spots, selection: $spotFilter)
         }
 
         .confirmationDialog("Удалить сессию и её лог?", isPresented: Binding(

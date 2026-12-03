@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS direct_messages(
     post TEXT REFERENCES posts(id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS direct_sender ON direct_messages(sender, recipient, created_at);
+CREATE TABLE IF NOT EXISTS message_reactions(
+    message TEXT NOT NULL REFERENCES direct_messages(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    emoji TEXT NOT NULL,
+    PRIMARY KEY(message, owner)
+);
 CREATE TABLE IF NOT EXISTS message_receipts(
     message TEXT PRIMARY KEY REFERENCES direct_messages(id) ON DELETE CASCADE,
     read INTEGER NOT NULL DEFAULT 0
@@ -746,21 +752,33 @@ def story_viewers(db, key, offset):
     return {"people":people[:30], "nextOffset":offset+30 if len(people)>30 else None}
 
 
+MESSAGE_EMOJIS = ("❤️", "😂", "🎉", "😢", "😮", "😅", "😊")
+
+
+def reaction_summary(mine, other):
+    return [{"emoji": emoji, "count": int(mine == emoji) + int(other == emoji), "mine": mine == emoji}
+            for emoji in MESSAGE_EMOJIS if emoji in (mine, other)]
+
+
 def thread(db, owner, peer):
-    query = """SELECT m.id,m.sender,m.body,m.created_at,m.post,a.filename,a.content_type,length(a.data),x.message IS NOT NULL,coalesce(x.read,0)
+    query = """SELECT m.id,m.sender,m.body,m.created_at,m.post,a.filename,a.content_type,length(a.data),x.message IS NOT NULL,coalesce(x.read,0),own.emoji,other.emoji
     FROM direct_messages m LEFT JOIN message_attachments a ON a.message=m.id
     LEFT JOIN message_receipts x ON x.message=m.id
+    LEFT JOIN message_reactions own ON own.message=m.id AND own.owner=?
+    LEFT JOIN message_reactions other ON other.message=m.id AND other.owner=?
     WHERE (m.sender=? AND m.recipient=?) OR (m.sender=? AND m.recipient=?)
     ORDER BY m.created_at DESC,m.id DESC LIMIT 100"""
     shared = {}
     output = []
-    for key, sender, body, date, post, filename, mime, size, delivered, read in reversed(list(db.execute(query, (owner, peer, peer, owner)))):
+    for key, sender, body, date, post, filename, mime, size, delivered, read, mine, theirs in reversed(
+            list(db.execute(query, (owner, peer, owner, peer, peer, owner)))):
         if post and post not in shared:
             shared[post] = next(iter(feed(db, owner, "single", post)), None)
         entry = shared.get(post)
         output.append({"id": key, "mine": sender == owner, "text": body, "createdAt": date, "postID": post,
                        "postCaption": entry["post"]["caption"] if entry else None, "sharedPost": entry,
                        "delivered": bool(delivered), "read": bool(read),
+                       "reactions": reaction_summary(mine, theirs),
                        "attachment": {"filename": filename, "contentType": mime, "size": size} if filename else None})
     return output
 
@@ -961,6 +979,7 @@ def application(env, start_response):
     post_action = re.fullmatch(r"/posts/([a-fA-F0-9-]{36})/(details|shaka|repost)", path)
     rider_path = re.fullmatch(r"/riders/([a-z0-9_]{2,64})(?:/(followers|following))?", path)
     attachment_path = re.fullmatch(r"/messages/([0-9a-f]{64})/([a-fA-F0-9-]{36})/attachment", path)
+    message_reaction = re.fullmatch(r"/messages/([0-9a-f]{64})/([a-fA-F0-9-]{36})/reaction", path)
     direct_path = re.fullmatch(r"/messages/([0-9a-f]{64})(?:/([a-fA-F0-9-]{36}))?", path)
     media_path = re.fullmatch(r"/posts/([a-fA-F0-9-]{36})/(photo|video)", path)
     comment_path = re.fullmatch(r"/posts/([a-fA-F0-9-]{36})/comments(?:/([a-fA-F0-9-]{36}))?", path)
@@ -1365,6 +1384,34 @@ def application(env, start_response):
                 return send("200 OK", activity(db, owner))
             elif (path, method) == ("/messages", "GET"):
                 return send("200 OK", inbox(db, owner))
+            elif message_reaction:
+                if method not in ("PUT", "DELETE"):
+                    return send("405 Method Not Allowed", {"error": "invalid reaction method"})
+                peer, message_id = message_reaction.groups()
+                try:
+                    message_id = identifier(message_id)
+                except ValueError:
+                    return send("404 Not Found", {"error": "unknown message"})
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute("""SELECT 1 FROM direct_messages WHERE id=?
+                    AND ((sender=? AND recipient=?) OR (sender=? AND recipient=?))""",
+                                  (message_id, owner, peer, peer, owner)).fetchone():
+                    return send("404 Not Found", {"error": "unknown message"})
+                emoji = None
+                if method == "PUT":
+                    try:
+                        raw = read_json(env, 256)
+                        emoji = raw.get("emoji") if isinstance(raw, dict) else None
+                        if emoji not in MESSAGE_EMOJIS:
+                            raise ValueError("unknown emoji")
+                    except (ValueError, TypeError, RecursionError):
+                        return send("400 Bad Request", {"error": "invalid emoji"})
+                    db.execute("""INSERT INTO message_reactions VALUES (?,?,?)
+                        ON CONFLICT(message,owner) DO UPDATE SET emoji=excluded.emoji""", (message_id, owner, emoji))
+                else:
+                    db.execute("DELETE FROM message_reactions WHERE message=? AND owner=?", (message_id, owner))
+                other = db.execute("SELECT emoji FROM message_reactions WHERE message=? AND owner=?", (message_id, peer)).fetchone()
+                return send("200 OK", reaction_summary(emoji, other[0] if other else None))
             elif method == "GET" and attachment_path:
                 peer, message_id = attachment_path.groups()
                 try:

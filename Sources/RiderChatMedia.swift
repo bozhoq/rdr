@@ -121,7 +121,7 @@ private enum RiderSpeechTranscription {
     }
 
     enum Failure: Error {
-        case permission, unavailable, noAudio, empty
+        case permission, unavailable, noAudio, empty, timedOut
 
         var message: String {
             switch self {
@@ -129,6 +129,7 @@ private enum RiderSpeechTranscription {
             case .unavailable: return "Распознавание русского языка на этом iPhone сейчас недоступно."
             case .noAudio: return "В кружочке нет звуковой дорожки."
             case .empty: return "Не удалось разобрать речь."
+            case .timedOut: return "Распознавание заняло слишком много времени. Нажми «А», чтобы повторить."
             }
         }
     }
@@ -146,21 +147,95 @@ private enum RiderSpeechTranscription {
         case .voice:
             return try await recognizeAudio(at: url, with: recognizer)
         case .circle:
-            let audio = RiderMediaEncoding.temporary("m4a")
-            defer { try? FileManager.default.removeItem(at: audio) }
-            let asset = AVURLAsset(url: url)
-            let tracks = try await asset.loadTracks(withMediaType: .audio)
-            guard !tracks.isEmpty else { throw Failure.noAudio }
+            let buffers = try await circleAudio(at: url)
+            let text = try await recognize(buffers, with: recognizer)
+            guard !text.isEmpty else { throw Failure.empty }
+            return text
+        }
+    }
+
+    private static func circleAudio(at url: URL) async throws -> [AVAudioPCMBuffer] {
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw Failure.noAudio }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        guard reader.canAdd(output) else { throw CocoaError(.fileReadCorruptFile) }
+        reader.add(output)
+        let duration = try await asset.load(.duration)
+        guard duration.seconds.isFinite, duration.seconds > 0 else { throw CocoaError(.fileReadCorruptFile) }
+        // Bound the decoded audio to the supported circle duration, including AAC padding.
+        reader.timeRange = CMTimeRange(start: .zero, duration: CMTimeMinimum(duration, CMTime(seconds: 59.8, preferredTimescale: 600)))
+        guard reader.startReading() else { throw reader.error ?? CocoaError(.fileReadCorruptFile) }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        var buffers: [AVAudioPCMBuffer] = []
+        while let sample = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
-            guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            let frames = CMSampleBufferGetNumSamples(sample)
+            guard frames > 0 else { continue }
+            guard let description = CMSampleBufferGetFormatDescription(sample) else { throw CocoaError(.fileReadCorruptFile) }
+            let format = AVAudioFormat(cmAudioFormatDescription: description)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            exporter.outputURL = audio
-            exporter.outputFileType = .m4a
-            await exporter.export()
-            try Task.checkCancellation()
-            guard exporter.status == .completed else { throw exporter.error ?? CocoaError(.fileWriteUnknown) }
-            return try await recognizeAudio(at: audio, with: recognizer)
+            buffer.frameLength = AVAudioFrameCount(frames)
+            guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(frames),
+                                                              into: buffer.mutableAudioBufferList) == 0 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            buffers.append(try monoBuffer(buffer))
+        }
+        try Task.checkCancellation()
+        guard reader.status == .completed else { throw reader.error ?? CocoaError(.fileReadCorruptFile) }
+        guard !buffers.isEmpty else { throw Failure.noAudio }
+        normalizeCircleSpeech(buffers)
+        return buffers
+    }
+
+    private static func monoBuffer(_ source: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
+        let channels = Int(source.format.channelCount)
+        guard channels > 0, let data = source.floatChannelData else { throw CocoaError(.fileReadCorruptFile) }
+        if channels == 1 { return source }
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: source.format.sampleRate, channels: 1),
+              let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: source.frameLength),
+              let mono = output.floatChannelData?[0] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        output.frameLength = source.frameLength
+        for frame in 0..<Int(source.frameLength) {
+            var sum: Float = 0
+            for channel in 0..<channels { sum += data[channel][frame * source.stride] }
+            mono[frame] = sum / Float(channels)
+        }
+        return output
+    }
+
+    private static func normalizeCircleSpeech(_ buffers: [AVAudioPCMBuffer]) {
+        var peak: Float = 0
+        var sumSquares = 0.0
+        var samples = 0
+        for buffer in buffers {
+            guard let channel = buffer.floatChannelData?[0] else { continue }
+            let count = Int(buffer.frameLength)
+            for index in 0..<count {
+                let value = channel[index]
+                peak = max(peak, abs(value))
+                sumSquares += Double(value) * Double(value)
+            }
+            samples += count
+        }
+        guard samples > 0, peak > 0.003, sumSquares.isFinite else { return }
+        let rms = Float(sqrt(sumSquares / Double(samples)))
+        let gain = min(3, 0.94 / peak, 0.075 / max(rms, 0.001))
+        guard gain > 1.05 else { return }
+        for buffer in buffers {
+            guard let channel = buffer.floatChannelData?[0] else { continue }
+            for index in 0..<Int(buffer.frameLength) { channel[index] *= gain }
         }
     }
 
@@ -177,18 +252,20 @@ private enum RiderSpeechTranscription {
             }
             try file.read(into: buffer, frameCount: frames)
             guard buffer.frameLength > 0 else { break }
-            let text = try await recognize(buffer, with: recognizer)
+            let text = try await recognize([buffer], with: recognizer)
             if !text.isEmpty { sections.append(text) }
         }
         guard !sections.isEmpty else { throw Failure.empty }
         return sections.joined(separator: " ")
     }
 
-    private static func recognize(_ buffer: AVAudioPCMBuffer, with recognizer: SFSpeechRecognizer) async throws -> String {
+    private static func recognize(_ buffers: [AVAudioPCMBuffer], with recognizer: SFSpeechRecognizer) async throws -> String {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = false
         request.addsPunctuation = true
+        request.taskHint = .dictation
+        request.contextualStrings = ["Rider", "кайт", "кайтсерфинг", "спот", "каталка", "твинтип", "гидрофойл"]
         let (results, continuation) = AsyncThrowingStream<String, Error>.makeStream()
         let task = recognizer.recognitionTask(with: request) { result, error in
             if let result, result.isFinal {
@@ -199,11 +276,24 @@ private enum RiderSpeechTranscription {
             }
         }
         defer { task.cancel() }
-        request.append(buffer)
+        for buffer in buffers {
+            try Task.checkCancellation()
+            request.append(buffer)
+        }
         request.endAudio()
-        for try await text in results { return text }
-        try Task.checkCancellation()
-        return ""
+        return try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask {
+                for try await text in results { return text }
+                try Task.checkCancellation()
+                return ""
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(55))
+                throw Failure.timedOut
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? ""
+        }
     }
 }
 

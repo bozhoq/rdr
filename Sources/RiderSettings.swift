@@ -272,8 +272,6 @@ private struct RiderAccountAvailability: Decodable {
 
 struct RiderAccountAccessSettings: View {
     @ObservedObject var recorder: SessionRecorder
-    @State private var confirmingExit = false
-    @State private var working = false
     @State private var notice: String?
     @State private var account: RiderAccountAvailability?
 
@@ -292,19 +290,13 @@ struct RiderAccountAccessSettings: View {
                 }
             }
             Section {
-                Button("Выйти из аккаунта", role: .destructive) { confirmingExit = true }
-                    .disabled(working)
+                RiderAccountExitButton(recorder: recorder, action: .signOut)
                 if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
             }
         }
         .task { await load() }
         .navigationTitle("Способы входа")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("Выйти из аккаунта?", isPresented: $confirmingExit, titleVisibility: .visible) {
-            Button("Выйти", role: .destructive, action: signOut)
-        } message: {
-            Text("Для повторного входа используй привязанный Telegram или код из письма.")
-        }
     }
 
     private func refresh(_: RiderCommunity.Registration) {
@@ -315,17 +307,52 @@ struct RiderAccountAccessSettings: View {
         do { account = try await RiderCommunity.decode("account") }
         catch { if !Task.isCancelled { notice = "Не удалось загрузить способы входа." } }
     }
+}
 
-    private func signOut() {
-        guard !working else { return }
+struct RiderAccountExitButton: View {
+    enum Action: Equatable {
+        case switchAccount, signOut
+
+        var title: String { self == .switchAccount ? "Сменить аккаунт" : "Выйти из аккаунта" }
+        var icon: String { self == .switchAccount ? "person.2" : "rectangle.portrait.and.arrow.right" }
+        var role: ButtonRole? { self == .signOut ? .destructive : nil }
+    }
+
+    @ObservedObject var recorder: SessionRecorder
+    let action: Action
+    @State private var confirming = false
+    @State private var working = false
+    @State private var notice: String?
+    @MainActor private static var changingSession = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Button(role: action.role) { confirming = true } label: {
+                Label(action.title, systemImage: action.icon)
+                    .foregroundStyle(action == .signOut ? RiderTheme.danger : RiderTheme.accent)
+            }
+            .disabled(working)
+            if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
+        }
+        .confirmationDialog(action.title + "?", isPresented: $confirming, titleVisibility: .visible) {
+            Button(action == .signOut ? "Выйти" : "Сменить", role: action.role, action: leave)
+        } message: {
+            Text(action == .signOut ? "Для повторного входа используй Telegram или код из письма."
+                                     : "Этот аккаунт сохранится на iPhone для быстрого входа.")
+        }
+    }
+
+    @MainActor private func leave() {
+        guard !working, !Self.changingSession else { return }
         guard recorder.live == nil, recorder.analyzingSessionID == nil else {
             notice = "Сначала заверши и сохрани каталку."
             return
         }
         working = true
+        Self.changingSession = true
         notice = nil
         Task {
-            defer { working = false }
+            defer { working = false; Self.changingSession = false }
             do {
                 let account: RiderAccountAvailability = try await RiderCommunity.decode("account")
                 guard account.canRecover else {
@@ -333,15 +360,21 @@ struct RiderAccountAccessSettings: View {
                     return
                 }
                 let current: RiderCommunity.Registration = try await RiderCommunity.decode("registration")
-                if let id = current.profileID { RiderLocalAccount.identify(id) }
+                guard let id = current.profileID, !current.required, current.verified == true else {
+                    notice = "Не удалось подтвердить текущий аккаунт. Попробуй ещё раз."
+                    return
+                }
                 guard recorder.live == nil, recorder.analyzingSessionID == nil else {
                     notice = "Сначала заверши и сохрани каталку."
                     return
                 }
                 let path = RiderCommunity.usesLANTrust ? "sos/receiver" : "sos/device"
                 let _: [String: Bool]? = try? await RiderCommunity.decode(path, method: "DELETE")
+                if action == .switchAccount { try RiderLocalAccount.remember(current, id: id) }
+                else { try RiderLocalAccount.forget(id) }
                 try RiderCommunity.clearDeviceCredential()
                 RiderSOSService.shared.resetAccount()
+                RiderLocalAccount.identify(id)
                 RiderLocalAccount.markSignedOut()
             } catch {
                 notice = "Не удалось выйти. Проверь подключение к Rider и повтори."
@@ -546,23 +579,47 @@ private struct RiderEmailCodeView: View {
 struct RiderSignInView: View {
     let onDone: (RiderCommunity.Registration) -> Void
     @State private var showEmail = false
+    @State private var showProviders = false
+    @State private var restoring: String?
+    @State private var accountError: String?
 
     var body: some View {
         ScrollView {
             VStack(spacing: 22) {
                 RDRWordmark().frame(maxWidth: .infinity)
-                Text("Войти через").font(.title2.bold())
-                HStack(alignment: .top, spacing: 18) {
-                    RiderTelegramLogin(intent: "login", onDone: onDone)
-                    Button { showEmail.toggle() } label: {
-                        RiderLoginIcon(symbol: "envelope.fill", color: RiderTheme.accent)
+                let accounts = RiderLocalAccount.savedAccounts
+                if !accounts.isEmpty && !showProviders {
+                    Text("Выбрать аккаунт").font(.title2.bold())
+                    ForEach(accounts) { account in
+                        Button { restore(account) } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(account.name).fontWeight(.semibold)
+                                    if let handle = account.username, !handle.isEmpty {
+                                        Text("@" + handle).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if restoring == account.id { ProgressView() }
+                            }.lagoonCard()
+                        }.buttonStyle(.plain).disabled(restoring != nil)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Войти через почту")
-                }
-                if showEmail {
-                    RiderEmailCodeView(intent: "login", onDone: onDone)
-                        .frame(maxWidth: 300, alignment: .leading)
+                    Button("Войти в другой аккаунт") { showProviders = true }.disabled(restoring != nil)
+                    if let accountError { Text(accountError).font(.footnote).foregroundStyle(.secondary) }
+                } else {
+                    Text("Войти через").font(.title2.bold())
+                    HStack(alignment: .top, spacing: 18) {
+                        RiderTelegramLogin(intent: "login", onDone: onDone)
+                        Button { showEmail.toggle() } label: {
+                            RiderLoginIcon(symbol: "envelope.fill", color: RiderTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Войти через почту")
+                    }
+                    if showEmail {
+                        RiderEmailCodeView(intent: "login", onDone: onDone)
+                            .frame(maxWidth: 300, alignment: .leading)
+                    }
                 }
             }
             .padding(24)
@@ -572,9 +629,23 @@ struct RiderSignInView: View {
         .background(RiderTheme.canvas.ignoresSafeArea())
         .scrollDismissesKeyboard(.interactively)
         .task {
+            guard RiderLocalAccount.savedAccounts.isEmpty else { return }
             if let profile: RiderCommunity.Registration = try? await RiderCommunity.decode("registration"),
                !Task.isCancelled, !profile.required, profile.verified == true {
                 onDone(profile)
+            }
+        }
+    }
+
+    @MainActor private func restore(_ account: RiderLocalAccount.SavedAccount) {
+        guard restoring == nil else { return }
+        restoring = account.id
+        accountError = nil
+        Task {
+            defer { restoring = nil }
+            do { onDone(try await RiderCommunity.resumeSavedAccount(account.id)) }
+            catch {
+                accountError = "Не удалось открыть сохранённый аккаунт. Проверь сеть или войди через Telegram или почту."
             }
         }
     }

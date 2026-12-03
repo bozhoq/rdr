@@ -13,6 +13,7 @@ from uuid import UUID
 import rider_community as service
 import rider_sos
 import rider_discovery
+import rider_demo
 import hashlib
 
 
@@ -550,6 +551,59 @@ class CommunityTests(unittest.TestCase):
         attachment = f"{conversation}/{message}/attachment"
         self.assertEqual(self.call("GET", attachment, self.audience, raw=True), photo)
         self.call("GET", attachment, third, expect=404)
+
+    def test_message_reactions_are_private_idempotent_and_replaceable(self):
+        first = self.publish(self.me, "first_reacts")["mine"]["id"]
+        second = self.publish(self.audience, "second_reacts")["mine"]["id"]
+        third = "c" * 72
+        self.publish(third, "third_reacts")
+        key = str(UUID(int=818))
+        message = f"/messages/{second}/{key}"
+        outgoing = message + "/reaction"
+        incoming = f"/messages/{first}/{key}/reaction"
+        self.call("PUT", message, self.me, {"text": "Привет"})
+        self.call("PUT", outgoing, self.me, {"emoji": "📌"}, expect=400)
+        self.call("PUT", incoming, third, {"emoji": "❤️"}, expect=404)
+        self.call("DELETE", incoming, third, expect=404)
+        mine = [{"emoji": "❤️", "count": 1, "mine": True}]
+        for _ in range(2):
+            self.assertEqual(self.call("PUT", outgoing, self.me, {"emoji": "❤️"}), mine)
+        self.assertEqual(self.call("GET", f"/messages/{first}", self.audience)[0]["reactions"],
+                         [{"emoji": "❤️", "count": 1, "mine": False}])
+        self.assertEqual(self.call("PUT", incoming, self.audience, {"emoji": "❤️"})[0]["count"], 2)
+        self.assertEqual(self.call("PUT", outgoing, self.me, {"emoji": "😂"}),
+                         [{"emoji": "❤️", "count": 1, "mine": False}, {"emoji": "😂", "count": 1, "mine": True}])
+        self.assertEqual(self.call("DELETE", incoming, self.audience), [{"emoji": "😂", "count": 1, "mine": False}])
+        self.assertEqual(self.call("DELETE", outgoing, self.me), [])
+
+    def test_demo_database_is_repeatable_and_exercises_privacy(self):
+        def picture(*args, **kwargs):
+            return b"\xff\xd8\xff\xd9"
+
+        with closing(sqlite3.connect(os.environ["RIDER_DB"])) as db:
+            rider_demo.seed(db, now=self.now, render=picture)
+            self.publish(self.me, "demo_tester")
+            for _ in range(2):
+                rider_demo.seed(db, now=self.now, viewer="demo_tester", render=picture)
+            self.assertEqual(db.execute("SELECT count(*) FROM direct_messages").fetchone()[0], 3)
+            self.assertEqual(db.execute("SELECT count(*) FROM posts").fetchone()[0], len(rider_demo.POSTS))
+        public = self.call("GET", "/riders/demo_vika", self.me)
+        self.assertEqual(len(public["rides"]), 12)
+        self.assertTrue(public["posts"])
+        self.assertGreater(public["points"], 0)
+        self.assertTrue(self.call("GET", "/riders/demo_lesha", self.me)["rider"]["profile"]["recordsPublic"])
+        self.assertFalse(self.call("GET", "/riders/demo_mira", self.me)["rider"]["profile"]["recordsPublic"])
+        private = self.call("GET", "/riders/demo_anya", self.me)
+        self.assertFalse(private["rider"]["profile"]["publicProfile"])
+        self.assertEqual(private["posts"], [])
+        self.assertEqual(len(self.call("GET", "/stories", self.me)), 3)
+        vika = rider_demo.identity("demo_vika")
+        self.assertEqual(self.call("GET", f"/messages/{vika}", self.me)[0]["reactions"],
+                         [{"emoji": "😊", "count": 1, "mine": False}])
+        with closing(sqlite3.connect(":memory:")) as existing:
+            existing.execute("CREATE TABLE profiles(id TEXT)")
+            with self.assertRaises(ValueError):
+                rider_demo.seed(existing, now=self.now, render=picture)
 
     def test_private_registered_rider_follows_and_activity_can_be_cleared(self):
         rider = self.call("PUT", "/me", self.me, dict(name="Private", username="private_rider",

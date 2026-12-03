@@ -219,7 +219,7 @@ struct RiderPersonalAnalytics: View {
             let kit = conditionsKit.flatMap { kits.contains($0) ? $0 : nil }
             let sample = atSpot.filter { kit == nil || RideDimension.kit.key($0) == kit }
             analyticsPanel("Условия каталки", icon: "wind") {
-                comparisonPicker("Спот", choices: spots, selection: Binding(
+                RideAnalyticsSpotPicker(catalogue: recorder.spots, names: spots, selection: Binding(
                     get: { spot }, set: { conditionsSpot = $0; conditionsKit = nil }
                 ))
                 if !kits.isEmpty {
@@ -249,8 +249,9 @@ struct RiderPersonalAnalytics: View {
         let sample = atSpot.filter { wind == nil || RideDimension.wind.key($0) == wind }
         analyticsPanel("Комплекты", icon: "sailboat") {
             if !spots.isEmpty {
-                comparisonPicker("Спот", choices: spots, selection: Binding(get: { spot }, set: { gearSpot = $0; gearWind = nil }),
-                                 all: "Все споты")
+                RideAnalyticsSpotPicker(catalogue: recorder.spots, names: spots,
+                                        selection: Binding(get: { spot }, set: { gearSpot = $0; gearWind = nil }),
+                                        all: "Все споты")
             }
             if !winds.isEmpty {
                 comparisonPicker("Ветер", choices: winds, selection: Binding(get: { wind }, set: { gearWind = $0 }),
@@ -598,23 +599,52 @@ private struct AnalyticsCard<Content: View>: View {
     }
 }
 
+private struct RideAnalyticsSpotPicker: View {
+    let catalogue: [RiderSpot]
+    let names: [String]
+    @Binding var selection: String?
+    var all: String? = nil
+    @State private var showing = false
+
+    var body: some View {
+        Button { showing = true } label: {
+            LabeledContent("Спот") {
+                Text(selection ?? all ?? "Выбрать").foregroundStyle(RiderTheme.accent)
+                    .multilineTextAlignment(.trailing)
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sheet(isPresented: $showing) {
+            let wanted = Set(names)
+            let spots = catalogue.filter { wanted.contains($0.name) }
+            let mapped = Set(spots.map(\.name))
+            NavigationStack {
+                RiderSpotSelection(spots: spots, selectedID: spots.first { $0.name == selection }?.id,
+                                   resetTitle: all, reset: { selection = nil; showing = false },
+                                   otherNames: names.filter { !mapped.contains($0) },
+                                   chooseName: { selection = $0; showing = false }) { spot in
+                    selection = spot.name
+                    showing = false
+                }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { showing = false } } }
+            }.tint(RiderTheme.accent)
+        }
+    }
+}
+
 private struct SpotWindAnalytics: View {
     let rides: [RiderPublicRide]
-    @State private var selectedSpot = ""
+    @State private var selectedSpot: String?
+    private static let catalogue = StarterSpots.load()
 
     var body: some View {
         let spots = Set(rides.compactMap { ride in
             ride.windDirection == nil ? nil : RideDimension.spot.key(ride)
         }).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         if let first = spots.first {
-            let spot = spots.contains(selectedSpot) ? selectedSpot : first
-            LabeledContent("Спот") {
-                Picker("Спот", selection: Binding(get: { spot }, set: { selectedSpot = $0 })) {
-                    ForEach(spots, id: \.self) { Text($0).tag($0) }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-            }
+            let spot = selectedSpot.flatMap { spots.contains($0) ? $0 : nil } ?? first
+            RideAnalyticsSpotPicker(catalogue: Self.catalogue, names: spots,
+                                    selection: Binding(get: { spot }, set: { selectedSpot = $0 }))
             RiderWindDirectionResults(rides: rides.filter { RideDimension.spot.key($0) == spot })
         } else {
             Text("Пока нет каталок с указанными спотом и направлением ветра.")
