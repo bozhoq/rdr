@@ -3499,22 +3499,21 @@ private struct RiderReactionEmojiPicker: View {
 }
 
 private struct RiderTopOptions: Equatable {
-    var followingOnly = false
     var country: String?
     var spot: UUID?
     var brand: String?
     var model: String?
     var area: Double?
 
-    func activeCount(for metric: RiderTopMetric) -> Int {
-        let social = followingOnly ? 1 : 0
-        guard metric != .rank else { return social }
-        return social + [country != nil, spot != nil, brand != nil || model != nil, area != nil].filter { $0 }.count
+    var activeCount: Int {
+        [country != nil, spot != nil, brand != nil || model != nil, area != nil].filter { $0 }.count
     }
 }
 
 private struct RiderTopFiltersSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Binding var followingOnly: Bool
     let metric: RiderTopMetric
     let spots: [RiderSpot]
     let apply: (RiderTopOptions) -> Void
@@ -3523,10 +3522,12 @@ private struct RiderTopFiltersSheet: View {
     @State private var choosingCountry = false
     @State private var choosingKite = false
 
-    init(metric: RiderTopMetric, spots: [RiderSpot], current: RiderTopOptions, apply: @escaping (RiderTopOptions) -> Void) {
+    init(metric: RiderTopMetric, spots: [RiderSpot], current: RiderTopOptions,
+         followingOnly: Binding<Bool>, apply: @escaping (RiderTopOptions) -> Void) {
         self.metric = metric
         self.spots = spots
         self.apply = apply
+        _followingOnly = followingOnly
         _draft = State(initialValue: current)
     }
 
@@ -3538,7 +3539,7 @@ private struct RiderTopFiltersSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    Toggle("Только мои подписки", isOn: $draft.followingOnly)
+                    Toggle("Только мои подписки", isOn: $followingOnly)
                 }
                 if metric != .rank {
                     Section("Где катались") {
@@ -3569,12 +3570,7 @@ private struct RiderTopFiltersSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
             .safeAreaInset(edge: .bottom) {
-                ViewThatFits(in: .horizontal) {
-                    HStack { resetButton; applyButton }
-                    VStack { resetButton; applyButton }
-                }
-                .padding(14)
-                .background(.bar)
+                if metric != .rank { filterActions }
             }
             .navigationDestination(isPresented: $choosingCountry) {
                 RiderTopCountryChoice(catalogue: RiderSpotCatalogue(spots)) { code in
@@ -3603,23 +3599,39 @@ private struct RiderTopFiltersSheet: View {
         .tint(RiderTheme.accent)
     }
 
-    private var resetButton: some View {
-        Button("Сбросить") {
-            if metric == .rank { draft.followingOnly = false } else { draft = RiderTopOptions() }
-            apply(draft)
-            dismiss()
+    private var filterActions: some View {
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            Button("Сбросить") {
+                apply(RiderTopOptions())
+                dismiss()
+            }
+            .font(.subheadline.weight(.medium))
+            Button("Применить") {
+                apply(draft)
+                dismiss()
+            }
+            .font(.subheadline.weight(.bold))
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(RiderTopFilterActionStyle())
+        .padding(14)
+        .background(.bar)
     }
 
-    private var applyButton: some View {
-        Button {
-            apply(draft)
-            dismiss()
-        } label: {
-            Text("Применить").frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.borderedProminent)
+}
+
+private struct RiderTopFilterActionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(Color.primary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(Color(uiColor: configuration.isPressed ? .secondarySystemFill : .tertiarySystemFill),
+                        in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -3731,6 +3743,7 @@ struct RiderTopsView: View {
     @State private var day = Date()
     @State private var choosingDay = false
     @State private var options = RiderTopOptions()
+    @State private var followingOnly = false
     @State private var choosingFilters = false
     @State private var cached: [CachedRanking] = []
     @State private var requests: [RiderTopFilter: Task<Void, Never>] = [:]
@@ -3833,7 +3846,8 @@ struct RiderTopsView: View {
         .toolbar(.hidden, for: .navigationBar)
         .scrollContentBackground(.hidden).background(RiderTheme.canvas)
         .sheet(isPresented: $choosingFilters) {
-            RiderTopFiltersSheet(metric: score, spots: recorder.spots, current: options) { options = $0 }
+            RiderTopFiltersSheet(metric: score, spots: recorder.spots, current: options,
+                                followingOnly: $followingOnly) { options = $0 }
         }
         .sheet(isPresented: $choosingDay) {
             RiderTopDaySheet(day: day) { date in day = date; period = .custom }
@@ -3843,7 +3857,7 @@ struct RiderTopsView: View {
     }
 
     private func requestFilter(at now: Date, season: Int) -> RiderTopFilter {
-        let following: Bool? = options.followingOnly ? true : nil
+        let following: Bool? = followingOnly ? true : nil
         if score == .rank {
             return RiderTopFilter(metric: score.rawValue, spotID: nil, spot: nil, startAt: nil, endAt: nil,
                                   season: season, followingOnly: following)
@@ -3883,7 +3897,7 @@ struct RiderTopsView: View {
                 }
             } label: { filterLabel(score.title) }
                 .accessibilityLabel("Показатель, \(score.title)")
-            let count = options.activeCount(for: score)
+            let count = (followingOnly ? 1 : 0) + (score == .rank ? 0 : options.activeCount)
             Button { choosingFilters = true } label: {
                 HStack(spacing: 4) {
                     Image(systemName: count > 0 ? "slider.horizontal.3" : "line.3.horizontal.decrease")

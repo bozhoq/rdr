@@ -1103,6 +1103,14 @@ private struct RecordingView: View {
                     .buttonStyle(.borderedProminent).controlSize(.large).tint(RiderTheme.action)
                     .disabled(recorder.sensorCheckRunning || !recorder.hasRecordingSensors ||
                               (!recorder.automaticConditions && !recorder.manualWindValid))
+                    if !recorder.sensorCheckRunning && recorder.checkedCalibration != nil {
+                        Button {
+                            showingSensorCheck = false
+                        } label: {
+                            Text("Вернуться").font(.headline).frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered).controlSize(.large)
+                    }
                 }.padding(20)
             }
             .background(RiderTheme.canvas.ignoresSafeArea())
