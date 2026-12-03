@@ -2551,6 +2551,14 @@ struct RiderInboxView: View {
     }
 }
 
+private struct RiderMessageAnchors: PreferenceKey {
+    static var defaultValue: [UUID: Anchor<CGRect>] { [:] }
+
+    static func reduce(value: inout [UUID: Anchor<CGRect>], nextValue: () -> [UUID: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, newer in newer })
+    }
+}
+
 struct RiderThreadView: View {
     @EnvironmentObject private var social: RiderSocialStore
     @Environment(\.scenePhase) private var phase
@@ -2567,6 +2575,7 @@ struct RiderThreadView: View {
     @State private var historyCursor: RiderMessage?
     @State private var messageRevision = 0
     @State private var reactionTarget: RiderMessage?
+    @State private var emojiTarget: RiderMessage?
     @State private var forwarding: RiderForwardSelection?
     @State private var selected: Set<UUID> = []
     @State private var selecting = false
@@ -2574,14 +2583,14 @@ struct RiderThreadView: View {
     @State private var confirmingDelete = false
     @State private var replyingTo: RiderMessage?
     @State private var scrollToMessage: UUID?
-    @State private var focusReplyAfterSheet = false
     @State private var savingReaction = false
     @State private var reactionNotice: String?
     @State private var visible = false
-    @State private var sendingAt: Date?
+    @State private var outgoingPreview: OutgoingPreview?
     @State private var draft = ""
     @State private var draftID = UUID()
     @State private var pending: PendingMessage?
+    @State private var failedText: TextDelivery?
     @State private var confirmingDiscard = false
     @State private var sending = false
     @FocusState private var composingText: Bool
@@ -2591,6 +2600,18 @@ struct RiderThreadView: View {
     @State private var attachment: RiderChatUpload?
     @State private var preparingAttachment = false
     @State private var error: String?
+
+    private struct OutgoingPreview {
+        let date = Date()
+        let text: String
+        let attachmentLabel: String?
+    }
+
+    private struct TextDelivery {
+        let id: UUID
+        let text: String
+        let replyTo: UUID?
+    }
 
     private struct PendingMessage: Codable {
         let id: UUID
@@ -2628,13 +2649,18 @@ struct RiderThreadView: View {
         VStack(spacing: 0) {
             RiderChatPlayerBar(playback: playback)
             if let pinned = messages?.first(where: { $0.pinned == true }) {
-                Button { scrollToMessage = pinned.id } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: "pin.fill").foregroundStyle(RiderTheme.accent)
+                Button {
+                    composingText = false
+                    scrollToMessage = pinned.id
+                } label: {
+                    Label {
                         Text(pinned.preview).lineLimit(1)
-                        Spacer()
+                    } icon: {
+                        Image(systemName: "pin.fill").foregroundStyle(RiderTheme.accent)
                     }
-                    .font(.subheadline).frame(minHeight: 44).padding(.horizontal, 14)
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .background(.bar)
                 }
                 .buttonStyle(.plain)
@@ -2644,6 +2670,14 @@ struct RiderThreadView: View {
             if selecting { selectionBar } else { composer }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityHidden(reactionTarget != nil)
+        .overlayPreferenceValue(RiderMessageAnchors.self) { anchors in
+            if let message = reactionTarget {
+                GeometryReader { geometry in
+                    contextOverlay(message, frame: anchors[message.id].map { geometry[$0] }, size: geometry.size)
+                }
+            }
+        }
         .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .images)
         .task(id: photo) { await attachPhoto() }
         .fullScreenCover(isPresented: $cameraPhoto) {
@@ -2685,10 +2719,14 @@ struct RiderThreadView: View {
         } message: {
             Text("Если сервер успел принять сообщение, оно останется в переписке.")
         }
-        .sheet(item: $reactionTarget, onDismiss: {
-            if focusReplyAfterSheet { composingText = true; focusReplyAfterSheet = false }
-        }) { message in
-            messageMenu(message)
+        .sheet(item: $emojiTarget) { message in
+            NavigationStack {
+                RiderReactionEmojiPicker {
+                    emojiTarget = nil
+                    pickReaction($0, current: message.reactions?.first(where: \.mine)?.emoji, message: message.id)
+                }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { emojiTarget = nil } } }
+            }
         }
         .sheet(item: $forwarding) { selection in
             NavigationStack {
@@ -2698,7 +2736,8 @@ struct RiderThreadView: View {
                 })
             }
         }
-        .confirmationDialog("Удалить выбранные сообщения?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+        .confirmationDialog(deleting.count == 1 ? "Удалить сообщение?" : "Удалить выбранные сообщения?",
+                            isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("Удалить у меня", role: .destructive) { remove(deleting, forEveryone: false) }
             if deleting.allSatisfy(\.mine) && !isFavorites {
                 Button("Удалить у всех", role: .destructive) { remove(deleting, forEveryone: true) }
@@ -2765,8 +2804,8 @@ struct RiderThreadView: View {
                         .id("threadLatest")
                     // The newest bubbles are measured first, even if older attachments have variable heights.
                     LazyVStack(spacing: 9) {
-                        if let sendingAt {
-                            sendingBubble(at: sendingAt)
+                        if let outgoingPreview {
+                            sendingBubble(outgoingPreview)
                                 .scaleEffect(x: 1, y: -1)
                         }
                         ForEach(messages.reversed()) { message in
@@ -2791,11 +2830,15 @@ struct RiderThreadView: View {
             }
             .scaleEffect(x: 1, y: -1)
             .scrollIndicators(.hidden)
-            .scrollDismissesKeyboard(.immediately)
+            .scrollDismissesKeyboard(.interactively)
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded {
+                if reactionTarget == nil && !selecting { composingText = false }
+            })
             .onChange(of: messages.last?.id) { _, _ in
                 scroll.scrollTo("threadLatest", anchor: .top)
             }
-            .onChange(of: sendingAt != nil) { _, sending in
+            .onChange(of: outgoingPreview != nil) { _, sending in
                 if sending { scroll.scrollTo("threadLatest", anchor: .top) }
             }
             .onChange(of: scrollToMessage) { _, id in
@@ -2808,13 +2851,11 @@ struct RiderThreadView: View {
         }
     }
 
-    private func sendingBubble(at date: Date) -> some View {
+    private func sendingBubble(_ preview: OutgoingPreview) -> some View {
         HStack {
-            if let attachment {
-                Text(attachment.contentType.hasPrefix("image/") ? "Фото" : attachment.contentType == "audio/mp4" ? "Голосовое" : "Кружочек")
-            }
-            if !text.isEmpty { Text(text) }
-            RiderPostDate(date: date)
+            if let label = preview.attachmentLabel { Text(label) }
+            if !preview.text.isEmpty { Text(preview.text) }
+            RiderPostDate(date: preview.date)
             receipt(delivered: false, read: false)
         }
         .font(.caption).padding(10)
@@ -2838,9 +2879,18 @@ struct RiderThreadView: View {
             }
             if pending != nil && !sending {
                 HStack {
-                    Button("Повторить отправку", action: send)
+                    Button("Повторить отправку") { send() }
                         .buttonStyle(.borderedProminent)
                     Button("Убрать из очереди", role: .destructive) { confirmingDiscard = true }
+                        .buttonStyle(.plain)
+                }
+                .font(.caption)
+            }
+            if let failedText, !sending {
+                HStack {
+                    Button("Повторить отправку") { send(retrying: failedText) }
+                        .buttonStyle(.borderedProminent)
+                    Button("Убрать из очереди", role: .destructive) { self.failedText = nil; error = nil }
                         .buttonStyle(.plain)
                 }
                 .font(.caption)
@@ -2858,7 +2908,7 @@ struct RiderThreadView: View {
                 }
             }
             RiderMentionSuggestions.forText($draft, editing: composingText, limit: 1000)
-            if composingText && !sending && pending == nil && recorder.beganAt == nil {
+            if composingText && pending == nil && recorder.beganAt == nil {
                 RiderQuickEmojiStrip.composer($draft, limit: 1000)
             }
             HStack(alignment: .center, spacing: 8) {
@@ -2870,16 +2920,16 @@ struct RiderThreadView: View {
                 }
                 if text.isEmpty && attachment == nil {
                     RiderChatCapture(recorder: recorder, event: recordEvent)
-                        .disabled(sending || savingReaction || preparingAttachment)
+                        .disabled(sending || failedText != nil || savingReaction || preparingAttachment)
                 } else if pending == nil {
-                    Button(action: send) {
+                    Button { send() } label: {
                         Image(systemName: "arrow.up").font(.body.bold())
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(.interaction, Rectangle())
                     }
                     .buttonStyle(.borderedProminent)
                     .accessibilityLabel("Отправить")
-                    .disabled(sending || savingReaction || preparingAttachment || recorder.busy)
+                    .disabled(sending || failedText != nil || savingReaction || preparingAttachment || recorder.busy)
                 }
             }
         }
@@ -2924,7 +2974,7 @@ struct RiderThreadView: View {
                     if !sending { draftID = UUID() }
                     if value.count > 1000 { draft = String(value.prefix(1000)) }
                 }
-                .disabled(sending || pending != nil || recorder.busy)
+                .disabled(pending != nil || recorder.busy)
         }
     }
 
@@ -2949,10 +2999,15 @@ struct RiderThreadView: View {
                 HStack(alignment: .center, spacing: 8) {
                     Image(systemName: selected.contains(message.id) ? "checkmark.circle.fill" : "circle")
                         .foregroundStyle(RiderTheme.accent)
-                    bubble(message).allowsHitTesting(false)
+                    bubble(message).allowsHitTesting(false).accessibilityHidden(true)
                 }
+                .frame(maxWidth: .infinity)
+                .background(selected.contains(message.id) ? RiderTheme.accent.opacity(0.13) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(message.preview)
             .accessibilityAddTraits(selected.contains(message.id) ? .isSelected : [])
         } else {
             bubble(message)
@@ -2984,12 +3039,19 @@ struct RiderThreadView: View {
             }
             if let attachment = message.attachment {
                 RiderChatAttachmentView(attachment: attachment, message: message.id, peer: peer.id,
-                                        author: message.mine ? "Ты" : peer.name, playback: playback)
+                                        author: message.mine ? "Ты" : peer.name, playback: playback) {
+                    showReactions(for: message)
+                }
             }
             if !message.text.isEmpty { RiderLinkedText(text: message.text, linkTint: chatStyle.linkColor) }
             HStack(spacing: 4) {
                 RiderPostDate(date: Date(timeIntervalSince1970: message.createdAt))
                 if message.mine && !isFavorites { receipt(delivered: message.delivered == true, read: message.read == true) }
+                if message.pinned == true {
+                    Image(systemName: "pin.fill").font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(chatStyle.linkColor)
+                        .accessibilityLabel("Закреплено")
+                }
             }
             if let reactions = message.reactions, !reactions.isEmpty {
                 HStack(spacing: 5) {
@@ -3012,13 +3074,16 @@ struct RiderThreadView: View {
         .padding(10)
         .background { chatStyle.bubble(mine: message.mine) }
         .contentShape(Rectangle())
-        .onLongPressGesture { showReactions(for: message) }
+        .anchorPreference(key: RiderMessageAnchors.self, value: .bounds) { [message.id: $0] }
+        .simultaneousGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in
+            showReactions(for: message)
+        })
         .accessibilityAction(named: Text("Действия с сообщением")) { showReactions(for: message) }
         .frame(maxWidth: .infinity, alignment: message.mine ? .trailing : .leading)
     }
 
     private func showReactions(for message: RiderMessage) {
-        guard !selecting, !savingReaction, !sending, recorder.beganAt == nil else { return }
+        guard reactionTarget == nil, !selecting, !savingReaction, !sending, recorder.beganAt == nil else { return }
         guard message.reactions != nil else {
             reactionNotice = "Для реакций нужно обновить сервер Rider."
             return
@@ -3041,83 +3106,133 @@ struct RiderThreadView: View {
         .background(RiderTheme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func messageMenu(_ message: RiderMessage) -> some View {
-        let current = visibleMessages.first { $0.id == message.id } ?? message
-        let reaction = current.reactions?.first(where: \.mine)?.emoji
-        return NavigationStack {
-            List {
-                Section {
-                    quoteLabel(message.mine ? "Ты" : peer.name, text: message.preview)
-                    HStack(spacing: 4) {
-                        RiderQuickEmojiStrip(selected: reaction) { pickReaction($0, current: reaction, message: message.id) }
-                        if message.actionsAvailable == true {
-                            NavigationLink {
-                                RiderReactionEmojiPicker { pickReaction($0, current: reaction, message: message.id) }
-                            } label: { Image(systemName: "face.smiling").font(.title3) }
-                                .accessibilityLabel("Все эмодзи")
-                        }
-                    }
-                }
-                Section {
-                    if message.actionsAvailable == true {
-                        Button {
-                            replyingTo = message
-                            draftID = UUID()
-                            focusReplyAfterSheet = true
-                            reactionTarget = nil
-                        } label: { Label("Ответить", systemImage: "arrowshape.turn.up.left") }
-                            .disabled(pending != nil)
-                    }
-                    if !message.text.isEmpty {
-                        Button {
-                            UIPasteboard.general.string = message.text
-                            reactionTarget = nil
-                        } label: { Label("Скопировать", systemImage: "doc.on.doc") }
-                    }
-                    if message.actionsAvailable == true {
-                        Button {
-                            reactionTarget = nil
-                            updateThread { try await RiderCommunity.pinMessage(message.id, with: peer.id, pinned: current.pinned != true) }
-                        } label: {
-                            Label(current.pinned == true ? "Открепить" : "Закрепить", systemImage: "pin")
-                        }
-                        NavigationLink {
-                            RiderInboxView(forwarding: RiderForwardSelection(peer: peer.id, messages: [message.id]),
-                                           onSent: { _ in reactionTarget = nil })
-                        } label: { Label("Переслать", systemImage: "arrowshape.turn.up.right") }
-                        NavigationLink {
-                            List {
-                                Button("Удалить у меня", role: .destructive) {
-                                    reactionTarget = nil
-                                    remove([message], forEveryone: false)
-                                }
-                                if message.mine && !isFavorites {
-                                    Button("Удалить у всех", role: .destructive) {
-                                        reactionTarget = nil
-                                        remove([message], forEveryone: true)
-                                    }
-                                }
-                            }
-                            .navigationTitle("Удалить сообщение")
-                            .navigationBarTitleDisplayMode(.inline)
-                        } label: { Label("Удалить", systemImage: "trash").foregroundStyle(.red) }
-                    }
-                }
-                if message.actionsAvailable == true {
-                    Section {
-                        Button {
-                            selected = [message.id]
-                            selecting = true
-                            reactionTarget = nil
-                        } label: { Label("Выбрать", systemImage: "checkmark.circle") }
-                    }
+    private func contextOverlay(_ message: RiderMessage, frame: CGRect?, size: CGSize) -> some View {
+        let bounds = CGRect(origin: .zero, size: size)
+        let focus = frame.flatMap { frame -> CGRect? in
+            let visible = frame.intersection(bounds)
+            return visible.isEmpty || visible.isNull ? nil : visible
+        }
+        let above = max(0, (focus?.minY ?? 0) - 16)
+        let below = max(0, size.height - (focus?.maxY ?? 0) - 16)
+        let showsBelow = below >= 332 || below >= above
+        let available = showsBelow ? below : above
+        let fitsBesideMessage = focus != nil && available >= 132
+        let panelHeight = min(336, fitsBesideMessage ? available : max(1, size.height - 24))
+        let width = min(344, max(1, size.width - 24))
+        let insetX = max(12, min(size.width - width - 12,
+                                 message.mine ? (focus?.maxX ?? size.width - 12) - width : (focus?.minX ?? 12)))
+        let positionedY = showsBelow ? (focus?.maxY ?? 0) + 8 : (focus?.minY ?? 0) - panelHeight - 8
+        let insetY = fitsBesideMessage ? positionedY : max(12, (size.height - panelHeight) / 2)
+
+        return ZStack(alignment: .topLeading) {
+            Path { path in
+                path.addRect(bounds)
+                if let focus, fitsBesideMessage {
+                    path.addRoundedRect(in: focus.insetBy(dx: -3, dy: -3),
+                                        cornerSize: CGSize(width: 16, height: 16))
                 }
             }
-            .navigationTitle("Действия")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { reactionTarget = nil } } }
+            .fill(Color.black.opacity(0.32), style: FillStyle(eoFill: true))
+            .allowsHitTesting(false)
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { reactionTarget = nil }
+                .accessibilityHidden(true)
+            if let focus, fitsBesideMessage {
+                RoundedRectangle(cornerRadius: 15)
+                    .strokeBorder(RiderTheme.accent.opacity(0.80), lineWidth: 1.5)
+                    .frame(width: focus.width + 4, height: focus.height + 4)
+                    .offset(x: focus.minX - 2, y: focus.minY - 2)
+                    .allowsHitTesting(false)
+            }
+            messageMenu(message, includesPreview: !fitsBesideMessage)
+                .frame(width: width, height: panelHeight)
+                .offset(x: insetX, y: insetY)
+                .accessibilityAction(.escape) { reactionTarget = nil }
         }
-        .presentationDragIndicator(.visible)
+    }
+
+    private func messageMenu(_ message: RiderMessage, includesPreview: Bool) -> some View {
+        let current = visibleMessages.first { $0.id == message.id } ?? message
+        let reaction = current.reactions?.first(where: \.mine)?.emoji
+        return VStack(alignment: .leading, spacing: 0) {
+            if includesPreview {
+                Text(message.preview)
+                    .font(.caption.weight(.semibold)).lineLimit(2)
+                    .padding(.horizontal, 12).padding(.top, 8)
+            }
+            HStack(spacing: 2) {
+                RiderQuickEmojiStrip(selected: reaction) { pickReaction($0, current: reaction, message: message.id) }
+                if current.actionsAvailable == true {
+                    Button {
+                        reactionTarget = nil
+                        emojiTarget = current
+                    } label: {
+                        Image(systemName: "face.smiling").font(.title3).frame(width: 42, height: 42)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Все эмодзи")
+                }
+            }.padding(6)
+            Divider()
+            ScrollView {
+                VStack(spacing: 0) {
+                    if current.actionsAvailable == true {
+                        messageAction("Ответить", icon: "arrowshape.turn.up.left") {
+                            replyingTo = current
+                            draftID = UUID()
+                            reactionTarget = nil
+                            composingText = true
+                        }
+                        .disabled(pending != nil)
+                    }
+                    if !current.text.isEmpty {
+                        messageAction("Скопировать", icon: "doc.on.doc") {
+                            UIPasteboard.general.string = current.text
+                            reactionTarget = nil
+                        }
+                    }
+                    if current.actionsAvailable == true {
+                        messageAction(current.pinned == true ? "Открепить" : "Закрепить", icon: "pin") {
+                            reactionTarget = nil
+                            updateThread { try await RiderCommunity.pinMessage(current.id, with: peer.id, pinned: current.pinned != true) }
+                        }
+                        messageAction("Переслать", icon: "arrowshape.turn.up.right") {
+                            reactionTarget = nil
+                            forwarding = RiderForwardSelection(peer: peer.id, messages: [current.id])
+                        }
+                        messageAction("Удалить", icon: "trash", role: .destructive) {
+                            reactionTarget = nil
+                            deleting = [current]
+                            confirmingDelete = true
+                        }
+                        Divider().padding(.horizontal, 12)
+                        messageAction("Выбрать", icon: "checkmark.circle") {
+                            selected = [current.id]
+                            selecting = true
+                            reactionTarget = nil
+                        }
+                    }
+                }.padding(.vertical, 4)
+            }
+        }
+        .background(RiderTheme.surface, in: RoundedRectangle(cornerRadius: 17))
+        .clipShape(RoundedRectangle(cornerRadius: 17))
+        .overlay { RoundedRectangle(cornerRadius: 17).strokeBorder(RiderTheme.border).allowsHitTesting(false) }
+        .shadow(color: .black.opacity(0.22), radius: 12, y: 4)
+    }
+
+    private func messageAction(_ title: String, icon: String, role: ButtonRole? = nil,
+                               action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            Label(title, systemImage: icon)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(role == .destructive ? RiderTheme.danger : Color.primary)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .padding(.horizontal, 14)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func pickReaction(_ emoji: String, current: String?, message: UUID) {
@@ -3270,11 +3385,12 @@ struct RiderThreadView: View {
         }
     }
 
-    private func send() {
-        let body = pending?.text ?? text
-        let upload = pending?.attachment ?? attachment
-        let id = pending?.id ?? draftID
-        let replyID = pending == nil ? replyingTo?.id : pending?.replyTo
+    private func send(retrying retry: TextDelivery? = nil) {
+        guard retry != nil || failedText == nil else { return }
+        let body = retry?.text ?? pending?.text ?? text
+        let upload = retry == nil ? pending?.attachment ?? attachment : nil
+        let id = retry?.id ?? pending?.id ?? draftID
+        let replyID = retry != nil ? retry?.replyTo : (pending == nil ? replyingTo?.id : pending?.replyTo)
         guard !sending, !savingReaction, !preparingAttachment, !body.isEmpty || upload != nil else { return }
         let file = pendingFile
         if let upload, pending == nil {
@@ -3296,12 +3412,21 @@ struct RiderThreadView: View {
                 return
             }
         }
-        composingText = false
         sending = true
-        sendingAt = Date()
+        if upload != nil {
+            composingText = false
+        } else if retry == nil {
+            draft = ""
+            draftID = UUID()
+            replyingTo = nil
+        }
+        let attachmentLabel = upload.map { item in
+            item.contentType.hasPrefix("image/") ? "Фото" : item.contentType == "audio/mp4" ? "Голосовое" : "Кружочек"
+        }
+        outgoingPreview = OutgoingPreview(text: body, attachmentLabel: attachmentLabel)
         error = nil
         Task {
-            defer { sending = false; sendingAt = nil }
+            defer { sending = false; outgoingPreview = nil }
             do {
                 let result = try await RiderCommunity.sendMessage(to: peer.id, id: id, text: body,
                                                                   post: nil, attachment: upload, replyTo: replyID)
@@ -3317,14 +3442,19 @@ struct RiderThreadView: View {
                     catch { self.error = "Сообщение отправлено. Не удалось очистить локальную очередь." }
                     pending = nil
                 }
-                draftID = UUID()
-                draft = ""
-                attachment = nil
-                replyingTo = nil
-                composingText = false
+                if upload != nil {
+                    draftID = UUID()
+                    draft = ""
+                    attachment = nil
+                    replyingTo = nil
+                } else {
+                    failedText = nil
+                }
             } catch RiderCommunity.Rejection.forbidden {
+                if upload == nil { failedText = TextDelivery(id: id, text: body, replyTo: replyID) }
                 error = "Сначала опубликуй профиль во вкладке «Райдер»."
             } catch {
+                if upload == nil { failedText = TextDelivery(id: id, text: body, replyTo: replyID) }
                 self.error = upload == nil ? "Не удалось отправить сообщение. Попробуй ещё раз."
                     : "Сервер не подтвердил отправку. Вложение сохранено для повтора."
             }
@@ -3398,6 +3528,7 @@ private struct RiderChatAttachmentView: View {
     let peer: String
     let author: String
     let playback: RiderChatPlayer
+    let onLongPress: () -> Void
     @State private var fullScreenPhoto: URL?
     @State private var shareFile: RiderChatFile?
     @State private var preview: UIImage?
@@ -3407,15 +3538,26 @@ private struct RiderChatAttachmentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if attachment.showsPhoto, let preview, let shareFile {
-                Button { fullScreenPhoto = shareFile.url } label: {
-                    Image(uiImage: preview).resizable().scaledToFit()
-                        .frame(maxWidth: 250, maxHeight: 260)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                }.buttonStyle(.plain).accessibilityLabel("Открыть фото во весь экран")
+                Image(uiImage: preview).resizable().scaledToFit()
+                    .frame(maxWidth: 250, maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .contentShape(Rectangle())
+                    .gesture(LongPressGesture(minimumDuration: 0.4).exclusively(before: TapGesture()).onEnded { gesture in
+                        switch gesture {
+                        case .first: onLongPress()
+                        case .second: fullScreenPhoto = shareFile.url
+                        }
+                    })
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("Открыть фото во весь экран")
+                    .accessibilityAction { fullScreenPhoto = shareFile.url }
+                    .accessibilityAction(named: Text("Действия с сообщением")) { onLongPress() }
             } else if let shareFile, attachment.isVoice || attachment.isCircle {
                 RiderChatPlayback(url: shareFile.url, circle: attachment.isCircle, message: message, title: author, playback: playback)
+                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in onLongPress() })
             } else if let shareFile {
                 ShareLink(item: shareFile, preview: SharePreview(attachment.filename)) { label("square.and.arrow.up") }
+                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in onLongPress() })
             } else if attachment.showsPhoto && !failed {
                 ProgressView("Загрузка фото").font(.caption)
             } else {
