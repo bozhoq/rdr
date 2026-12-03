@@ -3731,6 +3731,84 @@ private struct RiderTopDaySheet: View {
     }
 }
 
+private struct RiderTopRangeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State var range: ClosedRange<Date>
+    @State private var selectingStart = true
+    let apply: (ClosedRange<Date>) -> Void
+
+    private var selectedDay: Binding<Date> {
+        Binding {
+            selectingStart ? range.lowerBound : range.upperBound
+        } set: { day in
+            if selectingStart {
+                range = day...max(day, range.upperBound)
+            } else {
+                range = min(day, range.lowerBound)...day
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    let layout = textSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+                    layout {
+                        dateButton("С", date: range.lowerBound, selectsStart: true)
+                        dateButton("По", date: range.upperBound, selectsStart: false)
+                    }
+                    DatePicker(selectingStart ? "Начало периода" : "Конец периода",
+                               selection: selectedDay, in: ...Date(), displayedComponents: .date)
+                        .datePickerStyle(.graphical)
+                        .labelsHidden()
+                }
+                .padding()
+            }
+            .background(RiderTheme.canvas)
+            .navigationTitle("Свой период")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } }
+            }
+            .safeAreaInset(edge: .bottom) {
+                Button("Применить") { apply(range); dismiss() }
+                    .font(.subheadline.weight(.bold))
+                    .buttonStyle(RiderTopFilterActionStyle())
+                    .padding(14)
+                    .background(.bar)
+            }
+        }
+        .tint(RiderTheme.accent)
+    }
+
+    private func dateButton(_ title: String, date: Date, selectsStart: Bool) -> some View {
+        let isSelected = selectingStart == selectsStart
+        return Button {
+            selectingStart = selectsStart
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(RiderTheme.accent)
+                Text(date.formatted(.dateTime.day().month(.abbreviated).year()))
+                    .font(.subheadline.weight(.semibold))
+            }
+            .foregroundStyle(Color.primary)
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
+            .background(RiderTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(isSelected ? RiderTheme.accent : RiderTheme.border, lineWidth: isSelected ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
 struct RiderTopsView: View {
     @EnvironmentObject private var social: RiderSocialStore
     @Environment(\.dynamicTypeSize) private var textSize
@@ -3742,6 +3820,8 @@ struct RiderTopsView: View {
     @State private var period = RiderTopPeriod.all
     @State private var day = Date()
     @State private var choosingDay = false
+    @State private var choosingRange = false
+    @State private var chosenRange: ClosedRange<Date>?
     @State private var options = RiderTopOptions()
     @State private var followingOnly = false
     @State private var choosingFilters = false
@@ -3852,6 +3932,14 @@ struct RiderTopsView: View {
         .sheet(isPresented: $choosingDay) {
             RiderTopDaySheet(day: day) { date in day = date; period = .custom }
         }
+        .sheet(isPresented: $choosingRange) {
+            let today = Date()
+            let firstDay = Calendar.current.date(byAdding: .day, value: -6, to: today) ?? today
+            RiderTopRangeSheet(range: chosenRange ?? (firstDay...today)) { range in
+                chosenRange = range
+                period = .customRange
+            }
+        }
         .task(id: RequestKey(filter: filter, revision: social.statisticsSynced)) { await load(filter) }
         .refreshable { await load(filter) }
     }
@@ -3866,7 +3954,7 @@ struct RiderTopsView: View {
         let country = options.country.map { code in
             RiderTopSpots(recorder.spots.filter { $0.catalogueCountry == code })
         }
-        let interval = period.interval(at: now, customDay: day)
+        let interval = period.interval(at: now, customDay: day, customRange: chosenRange)
         return RiderTopFilter(metric: score.rawValue, spotID: nil, spot: nil,
                               startAt: interval?.start.timeIntervalSince1970, endAt: interval?.end.timeIntervalSince1970,
                               followingOnly: following, countrySpots: country,
@@ -3874,18 +3962,32 @@ struct RiderTopsView: View {
                               kiteModel: options.model, kiteSize: options.area)
     }
 
+    private var periodTitle: String {
+        switch period {
+        case .custom:
+            return day.formatted(.dateTime.day().month(.abbreviated).year())
+        case .customRange:
+            guard let range = chosenRange else { return period.title }
+            let dayMonth = Date.FormatStyle.dateTime.day().month(.abbreviated)
+            return range.lowerBound.formatted(dayMonth) + " – " + range.upperBound.formatted(dayMonth.year())
+        default:
+            return period.title
+        }
+    }
+
     private var filters: some View {
         HStack(alignment: .top, spacing: 7) {
             if score != .rank {
-                let title = period == .custom ? day.formatted(.dateTime.day().month(.abbreviated).year()) : period.title
+                let title = periodTitle
                 Menu {
-                    ForEach(RiderTopPeriod.allCases.filter { $0 != .custom }) { item in
+                    ForEach(RiderTopPeriod.allCases.filter { $0 != .custom && $0 != .customRange }) { item in
                         Button { period = item } label: {
                             if period == item { Label(item.title, systemImage: "checkmark") }
                             else { Text(item.title) }
                         }
                     }
                     Button { choosingDay = true } label: { Label("Выбрать свою дату", systemImage: "calendar") }
+                    Button { choosingRange = true } label: { Label("Выбрать свой период", systemImage: "calendar") }
                 } label: { filterLabel(title) }
                     .accessibilityLabel("Период, \(title)")
             }

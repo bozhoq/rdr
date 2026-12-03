@@ -491,7 +491,7 @@ struct RiderSeasonProgress {
 }
 
 enum RiderTopPeriod: String, CaseIterable, Identifiable {
-    case all, today, yesterday, week, month, custom
+    case all, today, yesterday, week, month, custom, customRange
 
     var id: Self { self }
     var title: String {
@@ -502,10 +502,12 @@ enum RiderTopPeriod: String, CaseIterable, Identifiable {
         case .week: return "Эта неделя"
         case .month: return "Этот месяц"
         case .custom: return "Выбрать день"
+        case .customRange: return "Свой период"
         }
     }
 
-    func interval(at now: Date, timeZone: TimeZone = .current, customDay: Date? = nil) -> DateInterval? {
+    func interval(at now: Date, timeZone: TimeZone = .current, customDay: Date? = nil,
+                  customRange: ClosedRange<Date>? = nil) -> DateInterval? {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         calendar.firstWeekday = 2
@@ -519,6 +521,10 @@ enum RiderTopPeriod: String, CaseIterable, Identifiable {
         case .week: return calendar.dateInterval(of: .weekOfYear, for: now)
         case .month: return calendar.dateInterval(of: .month, for: now)
         case .custom: return customDay.flatMap { calendar.dateInterval(of: .day, for: $0) }
+        case .customRange:
+            guard let customRange,
+                  let end = calendar.dateInterval(of: .day, for: customRange.upperBound)?.end else { return nil }
+            return DateInterval(start: calendar.startOfDay(for: customRange.lowerBound), end: end)
         }
     }
 }

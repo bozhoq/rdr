@@ -201,6 +201,13 @@ import FoundationXML
         let yesterdayMidnight = dateParser.date(from: "2025-12-31T00:00:00+03:00")!
         let mondayMidnight = dateParser.date(from: "2025-12-29T00:00:00+03:00")!
         let nextMonthMidnight = dateParser.date(from: "2026-02-01T00:00:00+03:00")!
+        let autumn = ISO8601DateFormatter().date(from: "2025-10-25T12:00:00Z")!
+        let last = ISO8601DateFormatter().date(from: "2025-10-26T12:00:00Z")!
+        let berlin = TimeZone(identifier: "Europe/Berlin")!
+        let twoDays = RiderTopPeriod.customRange.interval(at: last, timeZone: berlin, customRange: autumn...last)
+        check(twoDays?.duration == 49 * 3600, "Custom period includes the entire last day across daylight saving")
+        let oneDay = RiderTopPeriod.customRange.interval(at: last, timeZone: berlin, customRange: last...last)
+        check(oneDay?.duration == 25 * 3600, "Custom period accepts one calendar day")
         let todayInterval = RiderTopPeriod.today.interval(at: rankingNow, timeZone: rankingZone)
         let yesterdayInterval = RiderTopPeriod.yesterday.interval(at: rankingNow, timeZone: rankingZone)
         check(todayInterval?.start == rankingMidnight && yesterdayInterval?.start == yesterdayMidnight &&
