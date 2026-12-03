@@ -42,10 +42,7 @@ private enum RideMeasure: String, CaseIterable {
         case .hours: return rides.reduce(0) { $0 + $1.seconds } / 3600
         case .count: return Double(rides.count)
         case .jumps: return Double(rides.reduce(0) { $0 + $1.jumps })
-        case .mean:
-            let known = rides.filter { $0.heightSum != nil && $0.jumps > 0 }
-            let count = known.reduce(0) { $0 + $1.jumps }
-            return count > 0 ? known.compactMap(\.heightSum).reduce(0, +) / Double(count) : nil
+        case .mean: return RiderJumpHeightSummary(rides)?.average
         case .best: return rides.compactMap(\.height).filter { $0.isFinite && $0 > 0 }.max()
         case .hang: return rides.compactMap(\.airtime).max()
         case .distance: return rides.compactMap(\.distance).max()
@@ -95,8 +92,9 @@ private struct RideFilter: Equatable {
 
 struct RiderPersonalAnalytics: View {
     @ObservedObject var recorder: SessionRecorder
-    @AppStorage("rider.username") private var username = ""
-    @State private var showingExample = false
+    var profileUsername: String = ""
+    @AppStorage("rider.username") private var localUsername = ""
+    @AppStorage("rider.analytics.showExample") private var showingExample = true
     @State private var period = RideFilter.Period.all
     @State private var section = Dashboard.overview
     @State private var conditionsSpot: String?
@@ -112,7 +110,11 @@ struct RiderPersonalAnalytics: View {
     }
 
     private var offersExample: Bool {
-        Bundle.main.bundleIdentifier == "local.kitesessions.prototype.pilot" && username.lowercased() == "bozhoq"
+        guard let account = Bundle.main.object(forInfoDictionaryKey: "RiderAnalyticsExampleUsername") as? String,
+              !account.isEmpty else { return false }
+        return [profileUsername, localUsername].contains {
+            RiderSearch.query($0).caseInsensitiveCompare(account) == .orderedSame
+        }
     }
 
     private var usingExample: Bool { offersExample && showingExample }
@@ -137,7 +139,9 @@ struct RiderPersonalAnalytics: View {
                                            description: Text("Статистика появится после завершённой каталки."))
                 } else {
                     switch section {
-                    case .overview: overview(rides)
+                    case .overview:
+                        RiderStatisticsHighlights(rides: rides)
+                        overview(rides)
                     case .conditions: conditions(rides)
                     case .gear: gear(rides)
                     }
@@ -152,30 +156,7 @@ struct RiderPersonalAnalytics: View {
         .onReceive(recorder.$history) { allRides = RiderPublicRide.summaries(in: $0) }
     }
 
-    private static let exampleRides: [RiderPublicRide] = {
-        let today = Date()
-        let spots = ["Лагуна Дахаб", "Лагуна Ми-Хоа, Фанранг", "Биг-Бей"]
-        let kites = ["CORE GTS5 · 9 м²", "Duotone Evo · 12 м²", "CORE XR7 · 10 м²"]
-        let boards = ["CORE Choice 5 · 137 × 41,5 см", "Duotone Jaime · 139 × 42 см"]
-        return [0, 2, 4, 7, 9, 11, 14, 17, 23, 28, 36, 51, 67, 92, 120, 156].enumerated().map { index, days in
-            let spot = index < 8 ? 0 : 1 + index % 2
-            let kit = index < 8 ? index % 2 : index % 3
-            let day = Calendar.current.date(byAdding: .day, value: -days, to: today) ?? today
-            let jumps = 8 + (index * 3) % 12
-            let height = 5.4 + Double((index * 7) % 15) * 0.44
-            return RiderPublicRide(id: UUID(), startedAt: day.timeIntervalSince1970,
-                                   seconds: Double(2200 + (index * 390) % 3200), jumps: jumps,
-                                   height: height, airtime: 1.2 + height * 0.29, distance: 12 + height * 4.1,
-                                   spot: spots[spot], kite: kites[kit], board: boards[kit % boards.count],
-                                   windMS: (index % 4 < 2 ? 8.8 : 12.2) + Double(index % 3) * 0.25,
-                                   windDirection: Double((index % 4 + 1) * 45),
-                                   heightSum: exampleHeights(peak: height, count: jumps).reduce(0, +))
-        }
-    }()
-
-    private static func exampleHeights(peak: Double, count: Int) -> [Double] {
-        [peak] + (1..<count).map { peak * (0.43 + Double($0 % 6) * 0.075) }
-    }
+    private static let exampleRides = RiderStatisticsExample.rides()
 
     private var periodPicker: some View {
         HStack {
@@ -195,9 +176,12 @@ struct RiderPersonalAnalytics: View {
         let seconds = rides.reduce(0) { $0 + $1.seconds }
         let jumps = rides.reduce(0) { $0 + $1.jumps }
         let heights = usingExample
-            ? rides.flatMap { ride in ride.height.map { Self.exampleHeights(peak: $0, count: ride.jumps) } ?? [] }
+            ? rides.flatMap { ride in ride.height.map { RiderStatisticsExample.heights(peak: $0, count: ride.jumps) } ?? [] }
             : sessions.flatMap { RiderPublicRide.measuredJumps(in: $0).compactMap(\.heightMeters) }
-        let distances = usingExample ? rides.map { $0.seconds * 3.2 } : sessions.compactMap { session -> Double? in
+        let distances = usingExample ? rides.enumerated().compactMap { index, ride in
+            guard index % 8 != 2 else { return nil }
+            return ride.seconds * (2.1 + Double((index * 3) % 19) * 0.14)
+        } : sessions.compactMap { session -> Double? in
             let value = session.gpsMetrics.flatMap { $0.accepted >= 2 ? $0.distanceMeters : nil }
                 ?? (session.gpsMetrics == nil && session.locationCount >= 2 ? session.distanceMeters : nil)
             return value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -548,12 +532,8 @@ struct RiderAnalytics: View {
                     ContentUnavailableView("Нет каталок", systemImage: "chart.bar",
                         description: Text("Закончи каталку, чтобы здесь появилась статистика."))
                 } else {
+                    RiderStatisticsHighlights(rides: rides)
                     overview
-                    AnalyticsCard(title: "Высота при разном ветре", icon: "wind",
-                                  help: "Сравни типичную высоту и лучший прыжок по диапазонам. Выбери один спот и комплект, чтобы условия были ближе.",
-                                  rides: rides, axes: [.spot, .kit]) { sample in
-                        RideWindComparison(rides: sample)
-                    }
                     AnalyticsCard(title: "Направление ветра на споте", icon: "location.north.line",
                                   help: "Сравни результаты для каждого направления ветра на одном споте.",
                                   rides: rides, axes: [.kit, .wind]) { sample in
@@ -563,11 +543,6 @@ struct RiderAnalytics: View {
                                   help: "Посмотри, меняется ли результат по месяцам. Переключись на часы или прыжки, чтобы сопоставить прогресс с накатом.",
                                   rides: rides, axes: [.spot, .kit, .wind]) { sample in
                         RideComparisonControls(rides: sample, defaultAxis: .month, defaultMeasure: .best, selectableAxis: false)
-                    }
-                    AnalyticsCard(title: "Накат на комплектах", icon: "sailboat",
-                                  help: "Узнай, на чём ты проводишь больше времени. Фильтр по ветру показывает, какие комплекты чаще идут в дело в этих условиях.",
-                                  rides: rides, axes: [.spot, .wind]) { sample in
-                        RideBars(rides: sample, by: .kit, measure: .hours, shares: true)
                     }
                     AnalyticsCard(title: "Накат по спотам", icon: "mappin.and.ellipse",
                                   help: "Сравни, где ты бываешь чаще. Фильтр по комплекту помогает вспомнить, какое снаряжение ты берёшь на каждый спот.",
@@ -594,6 +569,101 @@ struct RiderAnalytics: View {
             Text("\(rides.reduce(0) { $0 + $1.jumps }.formatted()) прыжков с замером высоты")
                 .font(.caption).foregroundStyle(.secondary)
         }.lagoonCard()
+    }
+}
+
+private struct RiderStatisticsHighlights: View {
+    let rides: [RiderPublicRide]
+
+    var body: some View {
+        AnalyticsCard(title: "Высота при разном ветре", icon: "wind",
+                      help: "Средняя по всем замеренным прыжкам. Диапазон показывает, как менялась средняя высота от каталки к каталке.",
+                      rides: rides, axes: [.spot, .kit, .kite, .board]) {
+            RideWindComparison(rides: $0)
+        }
+        AnalyticsCard(title: "Накат на комплектах", icon: "sailboat",
+                      help: "Общее время на каждом комплекте. Фильтры помогают сравнить накат при определённом ветре или на одном споте.",
+                      rides: rides, axes: [.spot, .wind, .kite, .board]) {
+            RideBars(rides: $0, by: .kit, measure: .hours, shares: true)
+        }
+        AnalyticsCard(title: "Накат на комплектах по спотам", icon: "mappin.and.ellipse",
+                      help: "Время на воде для каждого сочетания комплекта и спота.",
+                      rides: rides, axes: [.spot, .kit, .wind]) {
+            KitSpotTimeRows(rides: $0)
+        }
+    }
+}
+
+private struct KitSpotTimeRows: View {
+    @Environment(\.dynamicTypeSize) private var textSize
+    let rides: [RiderPublicRide]
+    @State private var expanded = false
+
+    private struct Pair: Hashable {
+        let kite: String
+        let board: String
+        let spot: String
+    }
+
+    private struct Row: Identifiable {
+        let id: Pair
+        let seconds: Double
+        let count: Int
+    }
+
+    private var rows: [Row] {
+        let complete = rides.compactMap { ride -> (Pair, Double)? in
+            guard RideDimension.kit.key(ride) != nil, let kite = ride.kite, let board = ride.board,
+                  let spot = RideDimension.spot.key(ride), ride.seconds.isFinite, ride.seconds > 0 else { return nil }
+            return (Pair(kite: kite, board: board, spot: spot), ride.seconds)
+        }
+        return Dictionary(grouping: complete, by: { $0.0 }).map { key, records in
+            Row(id: key, seconds: records.reduce(0) { $0 + $1.1 }, count: records.count)
+        }.sorted { first, second in
+            if first.seconds != second.seconds { return first.seconds > second.seconds }
+            let a = (first.id.kite, first.id.board, first.id.spot)
+            let b = (second.id.kite, second.id.board, second.id.spot)
+            return a < b
+        }
+    }
+
+    var body: some View {
+        let results = rows
+        if results.isEmpty {
+            Text("Нужны каталки с указанными комплектом и спотом.")
+                .font(.subheadline).foregroundStyle(.secondary)
+        } else {
+            if !textSize.isAccessibilitySize {
+                HStack(spacing: 12) {
+                    Text("Комплект").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Спот и время").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            ForEach(expanded ? results : Array(results.prefix(6))) { row in
+                let layout = textSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                    : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+                layout {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.id.kite).font(.subheadline.weight(.semibold))
+                        Text(row.id.board).font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.id.spot).font(.caption).foregroundStyle(.secondary)
+                        Text(durationText(row.seconds)).font(.subheadline.weight(.bold)).monospacedDigit()
+                        Text("\(row.count.formatted()) каталок").font(.caption2).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(10)
+                .background(RiderTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityElement(children: .combine)
+            }
+            if results.count > 6 {
+                Button(expanded ? "Свернуть" : "Показать все · \(results.count)") { expanded.toggle() }
+                    .font(.subheadline)
+            }
+        }
     }
 }
 
@@ -767,72 +837,78 @@ struct RiderWindDirectionResults: View {
 }
 
 private struct RideWindComparison: View {
+    @Environment(\.dynamicTypeSize) private var textSize
     let rides: [RiderPublicRide]
 
     private struct Band: Identifiable {
         let id: RideWindBand
-        let heights: [Double]
-        var best: Double { heights[heights.count - 1] }
-        var median: Double {
-            let middle = heights.count / 2
-            return heights.count.isMultiple(of: 2) ? (heights[middle - 1] + heights[middle]) / 2 : heights[middle]
-        }
+        let height: RiderJumpHeightSummary?
+        let best: Double?
+        let count: Int
+    }
+
+    private var bands: [Band] {
+        let pairs = rides.compactMap { ride in ride.windMS.flatMap(RideWindBand.init).map { ($0, ride) } }
+        return Dictionary(grouping: pairs, by: { $0.0 }).compactMap { band, group in
+            let sample = group.map { $0.1 }
+            let summary = RiderJumpHeightSummary(sample)
+            let best = RideMeasure.best.value(in: sample)
+            guard summary != nil || best != nil else { return nil }
+            return Band(id: band, height: summary, best: best, count: sample.count)
+        }.sorted { $0.id < $1.id }
     }
 
     var body: some View {
-        let pairs = rides.compactMap { ride -> (RideWindBand, Double)? in
-            guard let wind = ride.windMS, let band = RideWindBand(wind),
-                  let height = ride.height, height.isFinite, height > 0 else { return nil }
-            return (band, height)
-        }
-        let rows = Dictionary(grouping: pairs, by: { $0.0 }).map { band, group in
-            Band(id: band, heights: group.map { $0.1 }.sorted())
-        }.sorted { $0.id < $1.id }
-        let maxHeight = rows.map(\.best).max() ?? 0
-        let comparable = rows.filter { $0.heights.count >= 3 }
+        let rows = bands
         if rows.isEmpty {
-            Text("Нет каталок, где записаны и ветер, и высота прыжка.").font(.subheadline).foregroundStyle(.secondary)
+            Text("Нет каталок с замерами ветра и высоты прыжков.")
+                .font(.subheadline).foregroundStyle(.secondary)
         } else {
-            if comparable.count >= 2, let leader = comparable.max(by: { $0.median < $1.median }),
-               let lowest = comparable.map(\.median).min(), leader.median - lowest >= 0.1 {
-                Text("Типичный максимум выше при \(leader.id.title) · \(RideMeasure.best.display(leader.median))")
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(RiderTheme.accent)
-            } else {
-                Text(comparable.count >= 2 ? "Типичная высота в этих диапазонах близка." : "Для сравнения нужно по 3 каталки хотя бы в двух диапазонах.")
-                    .font(.subheadline.weight(.medium))
+            if !textSize.isAccessibilitySize {
+                HStack(spacing: 12) {
+                    Text("Ветер").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Высота прыжков").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }
-            HStack {
-                Label("Типично", systemImage: "capsule.fill")
-                    .foregroundStyle(RiderTheme.accent)
-                Label("Рекорд", systemImage: "line.diagonal")
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("\(pairs.count) из \(rides.count) каталок")
-            }.font(.caption2)
             ForEach(rows) { row in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(row.id.title).fontWeight(.semibold)
-                        Spacer()
-                        Text(row.heights.count >= 3 ? RideMeasure.best.display(row.median) : "—")
-                        Text(" / \(RideMeasure.best.display(row.best))").foregroundStyle(.secondary)
-                    }.font(.subheadline).monospacedDigit()
-                    GeometryReader { box in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(.secondary.opacity(0.12))
-                            Capsule().fill(.secondary.opacity(0.5)).frame(width: box.size.width * CGFloat(row.best / maxHeight))
-                            if row.heights.count >= 3 {
-                                Capsule().fill(RiderTheme.accent).frame(width: box.size.width * CGFloat(row.median / maxHeight))
-                            }
-                        }
-                    }.frame(height: 6).accessibilityHidden(true)
-                    Text("\(row.heights.count) каталок" + (row.heights.count < 3 ? " · мало данных" : ""))
-                        .font(.caption2).foregroundStyle(.secondary)
-                }.accessibilityElement(children: .combine)
+                bandRow(row)
             }
-            Text("«Типично» — медиана лучших прыжков каждой каталки. Ветер берётся на старте записи, для ручного диапазона — его середина.")
-                .font(.caption2).foregroundStyle(.secondary)
         }
+    }
+
+    private func bandRow(_ row: Band) -> some View {
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+        return layout {
+            Text(row.id.title)
+                .font(.subheadline.weight(.semibold)).monospacedDigit()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 4) {
+                if let height = row.height {
+                    Text(RideMeasure.mean.display(height.average) + " в среднем")
+                        .font(.subheadline.weight(.bold)).monospacedDigit()
+                    if let range = height.rideAverageBounds {
+                        Text("По каталкам от \(meters(range.lowerBound)) до \(meters(range.upperBound)) м")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("\(height.rideCount.formatted()) каталок · \(height.jumpCount.formatted()) прыжков")
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else if let best = row.best {
+                    Text(RideMeasure.best.display(best) + " максимум").font(.subheadline.weight(.semibold))
+                    Text("Средняя высота недоступна · \(row.count.formatted()) каталок")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(10)
+        .background(RiderTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func meters(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0...1)))
     }
 }
 

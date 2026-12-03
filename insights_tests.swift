@@ -14,6 +14,20 @@ import FoundationXML
         LocationSample(timestamp: origin.addingTimeInterval(t), latitude: lat, longitude: lon, horizontalAccuracyMeters: accuracy, speedMetersPerSecond: speed, speedAccuracyMetersPerSecond: speedAccuracy)
     }
     static func main() throws {
+        let example = RiderStatisticsExample.rides()
+        check(example.count == 120 && Set(example.compactMap(\.spot)).count == 4 &&
+              Set(example.compactMap(\.kite)).count == 5, "Statistics example has independent spots and kits")
+        let light = RiderPublicRide(id: UUID(), startedAt: 0, seconds: 100, jumps: 5, height: 8, airtime: nil,
+                                    distance: nil, heightSum: 20)
+        let strong = RiderPublicRide(id: UUID(), startedAt: 0, seconds: 100, jumps: 15, height: 12, airtime: nil,
+                                     distance: nil, heightSum: 90)
+        let noSamples = RiderPublicRide(id: UUID(), startedAt: 0, seconds: 100, jumps: 8, height: 10, airtime: nil,
+                                        distance: nil)
+        let heights = RiderJumpHeightSummary([light, strong, noSamples])
+        check(heights?.average == 5.5 && heights?.rideAverageBounds == 4.0...6.0 &&
+              heights?.rideCount == 2 && heights?.jumpCount == 20, "Wind summary weights jumps and separates ride averages")
+        check(RiderJumpHeightSummary([noSamples]) == nil, "Do not use an old ride's peak as average jump height")
+
         check(KiteCatalog.models(matching: "gts").contains { $0.title == "CORE GTS5" },
               "Model names are searchable without the kite brand")
         check(KiteCatalog.models(matching: "Core GTS 5").first?.title == "CORE GTS5",

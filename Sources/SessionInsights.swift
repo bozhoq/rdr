@@ -85,6 +85,71 @@ struct RiderPublicRide: Codable, Equatable, Identifiable {
     }
 }
 
+struct RiderJumpHeightSummary {
+    let average: Double
+    let rideAverageBounds: ClosedRange<Double>?
+    let rideCount: Int
+    let jumpCount: Int
+
+    init?(_ rides: [RiderPublicRide]) {
+        let readings = rides.compactMap { ride -> (sum: Double, jumps: Int)? in
+            guard let sum = ride.heightSum, sum.isFinite, sum >= 0, ride.jumps > 0 else { return nil }
+            return (sum, ride.jumps)
+        }
+        let count = readings.reduce(0) { $0 + $1.jumps }
+        guard count > 0 else { return nil }
+        average = readings.reduce(0) { $0 + $1.sum } / Double(count)
+        rideCount = readings.count
+        jumpCount = count
+        let averages = readings.map { $0.sum / Double($0.jumps) }
+        if let low = averages.min(), let high = averages.max(), high - low >= 0.1 {
+            rideAverageBounds = low...high
+        } else {
+            rideAverageBounds = nil
+        }
+    }
+}
+
+enum RiderStatisticsExample {
+    static func rides(at today: Date = Date()) -> [RiderPublicRide] {
+        let spots = ["Лагуна Дахаб", "Лагуна Ми-Хоа, Фанранг", "Биг-Бей", "Кайт-Бич, Блауберг"]
+        let kits = [
+            ("Duotone Evo · 12 м²", "Duotone Jaime · 139 × 42 см", 0),
+            ("CORE GTS5 · 9 м²", "CORE Choice 5 · 137 × 41,5 см", 1),
+            ("CORE XR7 · 10 м²", "CORE Choice 5 · 137 × 41,5 см", 1),
+            ("North Orbit · 8 м²", "North Atmos · 136 × 40 см", 2),
+            ("Ozone Enduro V5 · 7 м²", "Duotone Jaime · 139 × 42 см", 3)
+        ]
+        let directions: [Double] = [0, 45, 90, 135, 180, 225, 270, 315]
+        let combinationCount = spots.count * kits.count
+        return (0..<120).map { index -> RiderPublicRide in
+            let spot = index % spots.count
+            let kit = kits[index / spots.count % kits.count]
+            let repeatIndex = index / combinationCount
+            let wind = kit.2 + repeatIndex / 2
+            let direction = directions[(spot + index / spots.count + repeatIndex) % directions.count]
+            let speed = Double(6 + wind * 2) + 0.35 + Double((index * 3) % 6) * 0.23
+            let age = index * 373 / 119
+            let date = Calendar.current.date(byAdding: .day, value: -age, to: today) ?? today
+            let jumps = index % 17 == 0 ? 0 : 5 + (index * 7) % 34
+            let height = 3.2 + Double(wind) * 1.22 + Double((index * 7) % 17) * 0.36
+            let measurements = heights(peak: height, count: jumps)
+            let seconds = Double(1200 + (index * 431 + repeatIndex * 841) % 6100)
+            return RiderPublicRide(id: UUID(), startedAt: date.timeIntervalSince1970, seconds: seconds,
+                                   jumps: jumps, height: measurements.max(),
+                                   airtime: jumps > 0 ? 0.9 + height * 0.29 : nil,
+                                   distance: jumps > 0 ? 9 + height * 4.3 : nil,
+                                   spot: spots[spot], kite: kit.0, board: kit.1, windMS: speed, windDirection: direction,
+                                   heightSum: measurements.isEmpty ? nil : measurements.reduce(0, +))
+        }
+    }
+
+    static func heights(peak: Double, count: Int) -> [Double] {
+        guard count > 0 else { return [] }
+        return [peak] + (1..<count).map { peak * (0.30 + Double($0 % 9) * 0.065) }
+    }
+}
+
 func riderPoints(_ points: Int, withPlus: Bool = false) -> String {
     let magnitude = points.magnitude
     let unit: String

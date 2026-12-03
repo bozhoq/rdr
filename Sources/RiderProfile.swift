@@ -899,7 +899,7 @@ struct RiderProfileView: View {
                     RiderCompactAction(icon: "clock.arrow.circlepath")
                 }.accessibilityLabel("История каталок")
                 NavigationLink {
-                    RiderPersonalAnalytics(recorder: recorder)
+                    RiderPersonalAnalytics(recorder: recorder, profileUsername: mine?.profile.username ?? username)
                 } label: {
                     RiderCompactAction(icon: "chart.bar.xaxis")
                 }.accessibilityLabel("Личная статистика")

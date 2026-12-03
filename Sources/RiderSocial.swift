@@ -3969,7 +3969,9 @@ struct RiderTopsView: View {
         case .customRange:
             guard let range = chosenRange else { return period.title }
             let dayMonth = Date.FormatStyle.dateTime.day().month(.abbreviated)
-            return range.lowerBound.formatted(dayMonth) + " – " + range.upperBound.formatted(dayMonth.year())
+            let sameYear = Calendar.current.isDate(range.lowerBound, equalTo: range.upperBound, toGranularity: .year)
+            let first = range.lowerBound.formatted(sameYear ? dayMonth : dayMonth.year())
+            return first + " – " + range.upperBound.formatted(dayMonth.year())
         default:
             return period.title
         }
