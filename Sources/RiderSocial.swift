@@ -2574,17 +2574,13 @@ private struct RiderMessageAnchors: PreferenceKey {
     }
 }
 
-private enum RiderThreadCoordinate: Hashable {
-    case history
-}
-
 private enum RiderThreadPosition: Equatable {
     case nearLatest, recent, history
 
-    init(offset: CGFloat) {
-        if offset > 180 {
+    init(distanceFromLatest: CGFloat) {
+        if distanceFromLatest > 120 {
             self = .history
-        } else if offset > 48 {
+        } else if distanceFromLatest > 48 {
             self = .recent
         } else {
             self = .nearLatest
@@ -2854,7 +2850,7 @@ struct RiderThreadView: View {
         GeometryReader { viewport in
             ZStack {
                 if messages != nil {
-                    messageHistory(visibleMessages)
+                    messageHistory(visibleMessages, viewportBottom: viewport.frame(in: .global).maxY)
                 } else {
                     ScrollView {
                         if error == nil {
@@ -2873,18 +2869,14 @@ struct RiderThreadView: View {
         }
     }
 
-    private func messageHistory(_ messages: [RiderMessage]) -> some View {
+    private func messageHistory(_ messages: [RiderMessage], viewportBottom: CGFloat) -> some View {
         ScrollViewReader { scroll in
-            ScrollView {
+            trackThreadPosition(ScrollView {
                 VStack(spacing: 0) {
-                    GeometryReader { marker in
-                        let offset = -marker.frame(in: .named(RiderThreadCoordinate.history)).minY
-                        Color.clear.preference(key: RiderThreadPositionKey.self,
-                                               value: RiderThreadPosition(offset: offset))
-                    }
-                    .frame(height: 1)
-                    .accessibilityHidden(true)
-                    .id("threadLatest")
+                    latestMarker(viewportBottom: viewportBottom)
+                        .frame(height: 1)
+                        .accessibilityHidden(true)
+                        .id("threadLatest")
                     // The newest bubbles are measured first, even if older attachments have variable heights.
                     LazyVStack(spacing: 9) {
                         if let outgoingPreview {
@@ -2910,11 +2902,9 @@ struct RiderThreadView: View {
                     }
                     .padding(14)
                 }
-            }
-            .coordinateSpace(name: RiderThreadCoordinate.history)
+            })
             .scaleEffect(x: 1, y: -1)
             .scrollIndicators(.hidden)
-            .onPreferenceChange(RiderThreadPositionKey.self) { threadPosition = $0 }
             .scrollDismissesKeyboard(.interactively)
             .contentShape(Rectangle())
             .simultaneousGesture(TapGesture().onEnded {
@@ -2935,7 +2925,7 @@ struct RiderThreadView: View {
                 }
             }
             .refreshable { await load() }
-            .overlay(alignment: .bottomTrailing) {
+            .overlay(alignment: .bottom) {
                 if threadPosition == .history, recorder.beganAt == nil {
                     Button {
                         lastVisitedPin = nil
@@ -2952,7 +2942,32 @@ struct RiderThreadView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("К последним сообщениям")
-                    .padding(.trailing, 14).padding(.bottom, 12)
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func trackThreadPosition<Content: View>(_ scrollView: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            scrollView.onScrollGeometryChange(for: RiderThreadPosition.self) { geometry in
+                RiderThreadPosition(distanceFromLatest: geometry.contentOffset.y + geometry.contentInsets.top)
+            } action: { _, position in
+                threadPosition = position
+            }
+        } else {
+            scrollView.onPreferenceChange(RiderThreadPositionKey.self) { threadPosition = $0 }
+        }
+    }
+
+    private func latestMarker(viewportBottom: CGFloat) -> some View {
+        Color.clear.background {
+            if #unavailable(iOS 18.0) {
+                GeometryReader { marker in
+                    // The newest edge moves below the viewport when scrolling back in the inverted chat.
+                    let distance = marker.frame(in: .global).maxY - viewportBottom
+                    Color.clear.preference(key: RiderThreadPositionKey.self,
+                                           value: RiderThreadPosition(distanceFromLatest: distance))
                 }
             }
         }

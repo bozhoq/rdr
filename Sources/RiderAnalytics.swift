@@ -369,7 +369,7 @@ struct RiderAnalytics: View {
 }
 
 private enum RiderStatisticsCard: String, CaseIterable {
-    case windHeight, kitTime, kitSpotTime, water, records, pace, monthlyHeight, spotTime, comparison, spotWind
+    case windHeight, kitTime, kitSpotTime, water, records, pace, monthlyHeight, spotTime, spotWind, comparison
 
     var personalOnly: Bool { self == .records || self == .pace }
 }
@@ -448,7 +448,7 @@ private struct RiderStatisticsFeed<Overview: View>: View {
         case .kitTime:
             AnalyticsCard(title: "Накат на комплектах", icon: .kiteAndBoard,
                           help: "Сумма времени записи по каждому комплекту за выбранный период.",
-                          rides: rides, axes: [.spot, .wind], pin: pin) {
+                          rides: rides, axes: [.wind], pin: pin) {
                 RideBars(rides: $0, by: .kit, measure: .hours, shares: true)
             }
         case .kitSpotTime:
@@ -972,8 +972,9 @@ private struct RideWindComparison: View {
         } else {
             if !textSize.isAccessibilitySize {
                 HStack(spacing: 12) {
-                    Text("Ветер").frame(maxWidth: .infinity, alignment: .leading)
-                    Text("Высота прыжков").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Ветер")
+                    Spacer(minLength: 8)
+                    Text("Высота прыжков")
                 }
                 .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }
@@ -984,33 +985,46 @@ private struct RideWindComparison: View {
     }
 
     private func bandRow(_ row: Band) -> some View {
-        let layout = textSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
-        return layout {
-            Text(row.id.title)
-                .font(.subheadline.weight(.semibold)).monospacedDigit()
-                .frame(maxWidth: .infinity, alignment: .leading)
-            VStack(alignment: .leading, spacing: 4) {
-                if let height = row.height {
-                    Text(RideMeasure.mean.display(height.average) + " в среднем")
-                        .font(.subheadline.weight(.bold)).monospacedDigit()
-                    if let range = height.rideAverageBounds {
-                        Text("По каталкам от \(meters(range.lowerBound)) до \(meters(range.upperBound)) м")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Text("\(height.rideCount.formatted()) каталок · \(height.jumpCount.formatted()) прыжков")
-                        .font(.caption2).foregroundStyle(.secondary)
-                } else if let best = row.best {
-                    Text(RideMeasure.best.display(best) + " максимум").font(.subheadline.weight(.semibold))
-                    Text("Средняя высота недоступна · \(row.count.formatted()) каталок")
-                        .font(.caption2).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 5) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    windLabel(row).fixedSize()
+                    Spacer(minLength: 8)
+                    heightLabel(row).fixedSize()
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    windLabel(row)
+                    heightLabel(row)
+                }
+            }
+            if let height = row.height {
+                if let range = height.rideAverageBounds {
+                    Text("По каталкам от \(meters(range.lowerBound)) до \(meters(range.upperBound)) м")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text("\(height.rideCount.formatted()) каталок · \(height.jumpCount.formatted()) прыжков")
+                    .font(.caption2).foregroundStyle(.secondary)
+            } else {
+                Text("Средняя высота недоступна · \(row.count.formatted()) каталок")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
         }
+        .lineLimit(nil)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(RiderTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
+    }
+
+    private func windLabel(_ row: Band) -> some View {
+        Text(row.id.title).font(.subheadline.weight(.semibold)).monospacedDigit()
+    }
+
+    private func heightLabel(_ row: Band) -> some View {
+        let average = row.height.map { RideMeasure.mean.display($0.average) + " в среднем" }
+        let maximum = row.best.map { RideMeasure.best.display($0) + " максимум" }
+        return Text(average ?? maximum ?? "—").font(.subheadline.weight(.bold)).monospacedDigit()
     }
 
     private func meters(_ value: Double) -> String {
