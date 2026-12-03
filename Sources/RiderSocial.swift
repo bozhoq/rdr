@@ -2583,6 +2583,7 @@ struct RiderThreadView: View {
     @State private var confirmingDelete = false
     @State private var replyingTo: RiderMessage?
     @State private var scrollToMessage: UUID?
+    @State private var pinHighlight: PinHighlight?
     @State private var savingReaction = false
     @State private var reactionNotice: String?
     @State private var visible = false
@@ -2600,6 +2601,11 @@ struct RiderThreadView: View {
     @State private var attachment: RiderChatUpload?
     @State private var preparingAttachment = false
     @State private var error: String?
+
+    private struct PinHighlight: Equatable {
+        let message: UUID
+        let activation = UUID()
+    }
 
     private struct OutgoingPreview {
         let date = Date()
@@ -2652,6 +2658,7 @@ struct RiderThreadView: View {
                 Button {
                     composingText = false
                     scrollToMessage = pinned.id
+                    pinHighlight = PinHighlight(message: pinned.id)
                 } label: {
                     Label {
                         Text(pinned.preview).lineLimit(1)
@@ -2677,6 +2684,12 @@ struct RiderThreadView: View {
                     contextOverlay(message, frame: anchors[message.id].map { geometry[$0] }, size: geometry.size)
                 }
             }
+        }
+        .task(id: pinHighlight) {
+            guard let highlight = pinHighlight else { return }
+            do { try await Task.sleep(for: .seconds(2)) }
+            catch { return }
+            if pinHighlight == highlight { pinHighlight = nil }
         }
         .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .images)
         .task(id: photo) { await attachPhoto() }
@@ -3073,6 +3086,19 @@ struct RiderThreadView: View {
         }
         .padding(10)
         .background { chatStyle.bubble(mine: message.mine) }
+        .overlay(alignment: message.mine ? .trailing : .leading) {
+            if pinHighlight?.message == message.id {
+                Capsule()
+                    .fill(Color(red: 0.23, green: 0.64, blue: 1))
+                    .frame(width: 4)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 2)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: pinHighlight?.message == message.id)
         .contentShape(Rectangle())
         .anchorPreference(key: RiderMessageAnchors.self, value: .bounds) { [message.id: $0] }
         .simultaneousGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in
