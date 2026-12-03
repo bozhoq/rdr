@@ -95,6 +95,8 @@ private struct RideFilter: Equatable {
 
 struct RiderPersonalAnalytics: View {
     @ObservedObject var recorder: SessionRecorder
+    @AppStorage("rider.username") private var username = ""
+    @State private var showingExample = false
     @State private var period = RideFilter.Period.all
     @State private var section = Dashboard.overview
     @State private var conditionsSpot: String?
@@ -109,10 +111,23 @@ struct RiderPersonalAnalytics: View {
         var id: Self { self }
     }
 
+    private var offersExample: Bool {
+        Bundle.main.bundleIdentifier == "local.kitesessions.prototype.pilot" && username.lowercased() == "bozhoq"
+    }
+
+    private var usingExample: Bool { offersExample && showingExample }
+
     var body: some View {
-        let rides = RideFilter(period: period).apply(to: allRides)
+        let rides = RideFilter(period: period).apply(to: usingExample ? Self.exampleRides : allRides)
         ScrollView {
             VStack(spacing: 14) {
+                if offersExample {
+                    Picker("Данные статистики", selection: $showingExample) {
+                        Text("Мои каталки").tag(false)
+                        Text("Пример").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                }
                 periodPicker
                 RiderSections(options: Dashboard.allCases, selection: $section, compact: true) { entry in
                     Text(entry.rawValue)
@@ -137,6 +152,31 @@ struct RiderPersonalAnalytics: View {
         .onReceive(recorder.$history) { allRides = RiderPublicRide.summaries(in: $0) }
     }
 
+    private static let exampleRides: [RiderPublicRide] = {
+        let today = Date()
+        let spots = ["Лагуна Дахаб", "Лагуна Ми-Хоа, Фанранг", "Биг-Бей"]
+        let kites = ["CORE GTS5 · 9 м²", "Duotone Evo · 12 м²", "CORE XR7 · 10 м²"]
+        let boards = ["CORE Choice 5 · 137 × 41,5 см", "Duotone Jaime · 139 × 42 см"]
+        return [0, 2, 4, 7, 9, 11, 14, 17, 23, 28, 36, 51, 67, 92, 120, 156].enumerated().map { index, days in
+            let spot = index < 8 ? 0 : 1 + index % 2
+            let kit = index < 8 ? index % 2 : index % 3
+            let day = Calendar.current.date(byAdding: .day, value: -days, to: today) ?? today
+            let jumps = 8 + (index * 3) % 12
+            let height = 5.4 + Double((index * 7) % 15) * 0.44
+            return RiderPublicRide(id: UUID(), startedAt: day.timeIntervalSince1970,
+                                   seconds: Double(2200 + (index * 390) % 3200), jumps: jumps,
+                                   height: height, airtime: 1.2 + height * 0.29, distance: 12 + height * 4.1,
+                                   spot: spots[spot], kite: kites[kit], board: boards[kit % boards.count],
+                                   windMS: (index % 4 < 2 ? 8.8 : 12.2) + Double(index % 3) * 0.25,
+                                   windDirection: Double((index % 4 + 1) * 45),
+                                   heightSum: exampleHeights(peak: height, count: jumps).reduce(0, +))
+        }
+    }()
+
+    private static func exampleHeights(peak: Double, count: Int) -> [Double] {
+        [peak] + (1..<count).map { peak * (0.43 + Double($0 % 6) * 0.075) }
+    }
+
     private var periodPicker: some View {
         HStack {
             Label("Период", systemImage: "calendar")
@@ -154,8 +194,10 @@ struct RiderPersonalAnalytics: View {
         let sessions = rides.compactMap { finished[$0.id] }
         let seconds = rides.reduce(0) { $0 + $1.seconds }
         let jumps = rides.reduce(0) { $0 + $1.jumps }
-        let heights = sessions.flatMap { RiderPublicRide.measuredJumps(in: $0).compactMap(\.heightMeters) }
-        let distances = sessions.compactMap { session -> Double? in
+        let heights = usingExample
+            ? rides.flatMap { ride in ride.height.map { Self.exampleHeights(peak: $0, count: ride.jumps) } ?? [] }
+            : sessions.flatMap { RiderPublicRide.measuredJumps(in: $0).compactMap(\.heightMeters) }
+        let distances = usingExample ? rides.map { $0.seconds * 3.2 } : sessions.compactMap { session -> Double? in
             let value = session.gpsMetrics.flatMap { $0.accepted >= 2 ? $0.distanceMeters : nil }
                 ?? (session.gpsMetrics == nil && session.locationCount >= 2 ? session.distanceMeters : nil)
             return value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -279,24 +321,35 @@ struct RiderPersonalAnalytics: View {
     @ViewBuilder private func record(_ title: String, icon: String, unit: String, field: KeyPath<RiderPublicRide, Double?>,
                                      in rides: [RiderPublicRide], sessions: [SessionSummary]) -> some View {
         let results = rides.compactMap { ride in ride[keyPath: field].map { (ride, $0) } }
-        if let (ride, result) = results.max(by: { $0.1 < $1.1 }), let session = sessions.first(where: { $0.id == ride.id }) {
-            NavigationLink {
-                SessionDetail(recorder: recorder, originalSession: session)
-            } label: {
-                HStack {
-                    Image(systemName: icon).foregroundStyle(RiderTheme.accent).frame(width: 24)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(title).font(.subheadline.weight(.semibold))
-                        Text([ride.spot, ride.date.formatted(date: .abbreviated, time: .omitted)].compactMap { $0 }
-                            .filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(metric(result, unit: unit)).font(.subheadline.weight(.bold)).monospacedDigit()
-                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
-                }.frame(minHeight: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+        if let (ride, result) = results.max(by: { $0.1 < $1.1 }) {
+            if let session = sessions.first(where: { $0.id == ride.id }) {
+                NavigationLink {
+                    SessionDetail(recorder: recorder, originalSession: session)
+                } label: {
+                    recordRow(title, icon: icon, unit: unit, ride: ride, result: result, opensSession: true)
+                }
+                .buttonStyle(.plain)
+            } else if usingExample {
+                recordRow(title, icon: icon, unit: unit, ride: ride, result: result, opensSession: false)
+            }
         }
+    }
+
+    private func recordRow(_ title: String, icon: String, unit: String, ride: RiderPublicRide,
+                           result: Double, opensSession: Bool) -> some View {
+        HStack {
+            Image(systemName: icon).foregroundStyle(RiderTheme.accent).frame(width: 24)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text([ride.spot, ride.date.formatted(date: .abbreviated, time: .omitted)].compactMap { $0 }
+                    .filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(metric(result, unit: unit)).font(.subheadline.weight(.bold)).monospacedDigit()
+            if opensSession { Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary) }
+        }
+        .frame(minHeight: 44).contentShape(Rectangle())
     }
 
     private func options(_ axis: RideDimension, in rides: [RiderPublicRide], byFrequency: Bool = false) -> [String] {
