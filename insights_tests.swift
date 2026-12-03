@@ -24,12 +24,19 @@ import FoundationXML
             RiderPublicRide(id: UUID(), startedAt: 0, seconds: 5000, jumps: 0, height: nil, airtime: nil,
                            distance: nil, spot: "Без комплекта"),
         ]
-        let busiest = RiderKitSpotUsage.summarize(kitRides, order: .mostTime)
-        let quietest = RiderKitSpotUsage.summarize(kitRides, order: .leastTime)
+        let busiest = RiderKitUsage.summarize(kitRides, spotOrder: .mostTime)
+        let quietest = RiderKitUsage.summarize(kitRides, spotOrder: .leastTime)
         check(busiest.map { $0.id.spot } == ["Лагуна", "Лагуна", "Мыс"] && busiest[0].seconds == 900,
               "Rank a spot by total usage across its kits, preserving kit rows")
         check(quietest.map { $0.id.spot } == ["Мыс", "Лагуна", "Лагуна"],
               "Least-used spots first while incomplete rides are excluded")
+        let unassignedRide = RiderPublicRide(id: UUID(), startedAt: 0, seconds: 26_279, jumps: 0, height: nil,
+                                             airtime: nil, distance: nil, kite: "9 м²", board: "Твинтип")
+        let kitTotals = RiderKitUsage.summarize(kitRides + [unassignedRide])
+        check(kitTotals.count == 2 && kitTotals[0].id.spot == nil && kitTotals[0].seconds == 28_579 &&
+              kitTotals[0].timeLabel == "7 ч 56 м", "Sum kit usage across spots and exclude seconds from its label")
+        check(RiderKitUsage.summarize(kitRides + [unassignedRide], spotOrder: .mostTime).count == 3,
+              "Unassigned rides contribute to kit totals without creating a spot row")
         let observations: [Double?] = [133, 135, 148, 360, 1, 180, .nan, -1, nil]
         let windRides = observations.map { direction in
             RiderPublicRide(id: UUID(), startedAt: 0, seconds: 900, jumps: 0, height: nil, airtime: nil,
@@ -51,8 +58,8 @@ import FoundationXML
         let noSamples = RiderPublicRide(id: UUID(), startedAt: 0, seconds: 100, jumps: 8, height: 10, airtime: nil,
                                         distance: nil)
         let heights = RiderJumpHeightSummary([light, strong, noSamples])
-        check(heights?.average == 5.5 && heights?.rideAverageBounds == 4.0...6.0 &&
-              heights?.rideCount == 2 && heights?.jumpCount == 20, "Wind summary weights jumps and separates ride averages")
+        check(heights?.average == 5.5 && heights?.rideCount == 2 && heights?.jumpCount == 20,
+              "Wind summary weights all measured jumps and counts the rides that contributed")
         check(RiderJumpHeightSummary([noSamples]) == nil, "Do not use an old ride's peak as average jump height")
 
         check(KiteCatalog.models(matching: "gts").contains { $0.title == "CORE GTS5" },

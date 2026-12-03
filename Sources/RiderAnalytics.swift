@@ -443,19 +443,19 @@ private struct RiderStatisticsFeed<Overview: View>: View {
         switch item {
         case .windHeight:
             AnalyticsCard(title: "Высота при разном ветре", icon: .rocket("wind"),
-                          help: "Средняя по всем замеренным прыжкам. Диапазон показывает, как менялась средняя высота от каталки к каталке.",
+                          help: "Приблизительная высота рассчитана по всем замеренным прыжкам при этой силе ветра.",
                           rides: rides, axes: [.spot, .kit], pin: pin) { RideWindComparison(rides: $0) }
         case .kitTime:
             AnalyticsCard(title: "Накат на комплектах", icon: .kiteAndBoard,
                           help: "Сумма времени записи по каждому комплекту за выбранный период.",
                           rides: rides, axes: [.wind], pin: pin) {
-                RideBars(rides: $0, by: .kit, measure: .hours, shares: true)
+                KitTimeRows(rides: $0)
             }
         case .kitSpotTime:
             AnalyticsCard(title: "Накат на комплектах по спотам", icon: .kiteAndSpot,
                           help: "Порядок спотов определяется суммарным временем на всех комплектах на каждом споте.",
                           rides: rides, axes: [.spot], pin: pin, spotOrder: $spotOrder) {
-                KitSpotTimeRows(rides: $0, order: spotOrder)
+                KitTimeRows(rides: $0, spotOrder: spotOrder)
             }
         case .water, .records, .pace:
             overview(item, pin)
@@ -486,49 +486,66 @@ private struct RiderStatisticsFeed<Overview: View>: View {
     }
 }
 
-private struct KitSpotTimeRows: View {
+private struct KitTimeRows: View {
     @Environment(\.dynamicTypeSize) private var textSize
     let rides: [RiderPublicRide]
-    let order: RiderKitSpotOrder
+    var spotOrder: RiderKitSpotOrder? = nil
     @State private var expanded = false
 
     var body: some View {
-        let results = RiderKitSpotUsage.summarize(rides, order: order)
-        if results.isEmpty {
-            Text("Нужны каталки с указанными комплектом и спотом.")
+        let rows = RiderKitUsage.summarize(rides, spotOrder: spotOrder)
+        let limit = spotOrder == nil ? 5 : 6
+        if rows.isEmpty {
+            Text(spotOrder == nil ? "Нужны каталки с указанным комплектом." : "Нужны каталки с указанными комплектом и спотом.")
                 .font(.subheadline).foregroundStyle(.secondary)
         } else {
-            if !textSize.isAccessibilitySize {
-                HStack(spacing: 12) {
-                    Text("Комплект").frame(maxWidth: .infinity, alignment: .leading)
-                    Text("Спот и время").frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            ForEach(expanded ? rows : Array(rows.prefix(limit))) { row in
+                kitRow(row)
             }
-            ForEach(expanded ? results : Array(results.prefix(6))) { row in
-                let layout = textSize.isAccessibilitySize
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-                    : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
-                layout {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(row.id.kite).font(.subheadline.weight(.semibold))
-                        Text(row.id.board).font(.caption).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(row.id.spot).font(.caption).foregroundStyle(.secondary)
-                        Text(durationText(row.seconds)).font(.subheadline.weight(.bold)).monospacedDigit()
-                        Text("\(row.count.formatted()) каталок").font(.caption2).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(10)
-                .background(RiderTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
-                .accessibilityElement(children: .combine)
-            }
-            if results.count > 6 {
-                Button(expanded ? "Свернуть" : "Показать все · \(results.count)") { expanded.toggle() }
+            if rows.count > limit {
+                Button(expanded ? "Свернуть" : "Показать все · \(rows.count)") { expanded.toggle() }
                     .font(.subheadline)
             }
         }
+    }
+
+    private func kitRow(_ row: RiderKitUsage) -> some View {
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+        return layout {
+            VStack(alignment: .leading, spacing: 5) {
+                Label {
+                    Text(row.id.kite).font(.subheadline.weight(.semibold))
+                } icon: {
+                    EquipmentGlyph(kind: .kite).rendered().frame(width: 18, height: 18)
+                        .foregroundStyle(RiderTheme.accent).accessibilityHidden(true)
+                }
+                Label {
+                    Text(row.id.board).font(.subheadline)
+                } icon: {
+                    EquipmentGlyph(kind: .board).rendered().frame(width: 18, height: 18)
+                        .foregroundStyle(RiderTheme.accent).accessibilityHidden(true)
+                }
+                if let spot = row.id.spot {
+                    Label {
+                        Text(spot).font(.caption).foregroundStyle(.secondary)
+                    } icon: {
+                        Image(uiImage: RiderSpotIcon.image).renderingMode(.template)
+                            .resizable().scaledToFit().frame(width: 18, height: 18)
+                            .foregroundStyle(RiderTheme.accent).accessibilityHidden(true)
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(row.timeLabel)
+                .font(.subheadline.weight(.bold)).monospacedDigit()
+                .fixedSize(horizontal: !textSize.isAccessibilitySize, vertical: true)
+        }
+        .padding(10)
+        .background(RiderTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -948,19 +965,20 @@ private struct RideWindComparison: View {
 
     private struct Band: Identifiable {
         let id: RideWindBand
-        let height: RiderJumpHeightSummary?
-        let best: Double?
-        let count: Int
+        let height: Double?
+        let rideCount: Int
+        let jumpCount: Int
     }
 
     private var bands: [Band] {
         let pairs = rides.compactMap { ride in ride.windMS.flatMap(RideWindBand.init).map { ($0, ride) } }
         return Dictionary(grouping: pairs, by: { $0.0 }).compactMap { band, group in
             let sample = group.map { $0.1 }
-            let summary = RiderJumpHeightSummary(sample)
-            let best = RideMeasure.best.value(in: sample)
-            guard summary != nil || best != nil else { return nil }
-            return Band(id: band, height: summary, best: best, count: sample.count)
+            if let summary = RiderJumpHeightSummary(sample) {
+                return Band(id: band, height: summary.average, rideCount: summary.rideCount, jumpCount: summary.jumpCount)
+            }
+            guard RideMeasure.best.value(in: sample) != nil else { return nil }
+            return Band(id: band, height: nil, rideCount: sample.count, jumpCount: sample.reduce(0) { $0 + $1.jumps })
         }.sorted { $0.id < $1.id }
     }
 
@@ -970,65 +988,30 @@ private struct RideWindComparison: View {
             Text("Нет каталок с замерами ветра и высоты прыжков.")
                 .font(.subheadline).foregroundStyle(.secondary)
         } else {
-            if !textSize.isAccessibilitySize {
-                HStack(spacing: 12) {
-                    Text("Ветер")
-                    Spacer(minLength: 8)
-                    Text("Высота прыжков")
-                }
-                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            }
-            ForEach(rows) { row in
-                bandRow(row)
-            }
+            ForEach(rows) { row in bandRow(row) }
         }
     }
 
     private func bandRow(_ row: Band) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    windLabel(row).fixedSize()
-                    Spacer(minLength: 8)
-                    heightLabel(row).fixedSize()
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    windLabel(row)
-                    heightLabel(row)
-                }
-            }
-            if let height = row.height {
-                if let range = height.rideAverageBounds {
-                    Text("По каталкам от \(meters(range.lowerBound)) до \(meters(range.upperBound)) м")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Text("\(height.rideCount.formatted()) каталок · \(height.jumpCount.formatted()) прыжков")
-                    .font(.caption2).foregroundStyle(.secondary)
-            } else {
-                Text("Средняя высота недоступна · \(row.count.formatted()) каталок")
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 10))
+        let height = row.height.map { "~" + $0.formatted(.number.precision(.fractionLength(2))) + " м" } ?? "—"
+        return layout {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.id.title).font(.subheadline.weight(.semibold)).monospacedDigit()
+                Text("\(row.rideCount.formatted()) каталок · \(row.jumpCount.formatted()) прыжков")
                     .font(.caption2).foregroundStyle(.secondary)
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(height)
+                .font(.subheadline.weight(.bold)).monospacedDigit()
+                .fixedSize(horizontal: !textSize.isAccessibilitySize, vertical: true)
         }
-        .lineLimit(nil)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(RiderTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
-    }
-
-    private func windLabel(_ row: Band) -> some View {
-        Text(row.id.title).font(.subheadline.weight(.semibold)).monospacedDigit()
-    }
-
-    private func heightLabel(_ row: Band) -> some View {
-        let average = row.height.map { RideMeasure.mean.display($0.average) + " в среднем" }
-        let maximum = row.best.map { RideMeasure.best.display($0) + " максимум" }
-        return Text(average ?? maximum ?? "—").font(.subheadline.weight(.bold)).monospacedDigit()
-    }
-
-    private func meters(_ value: Double) -> String {
-        value.formatted(.number.precision(.fractionLength(0...1)))
     }
 }
 
