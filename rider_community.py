@@ -18,6 +18,7 @@ from urllib.request import urlopen
 import rider_sos
 import rider_discovery
 import rider_identity
+import rider_moderation
 
 VISIBILITY_FIELDS = ("publicProfile", "statsPublic", "recordsPublic")
 RECORD_FIELDS = {"height", "airtime", "distance", "heightSum"}
@@ -444,7 +445,7 @@ def rider_path_result(db, owner, key, relation):
         key = owner
     row = db.execute(RIDER_QUERY + """WHERE (p.id=? OR p.id=(SELECT owner FROM handles WHERE username=?))
         """, (owner, key, key)).fetchone()
-    if row is None:
+    if row is None or rider_moderation.hidden(db, row[0]):
         return None
     key = row[0]
     if relation and key != owner and not json.loads(row[1]).get("publicProfile", True):
@@ -730,6 +731,7 @@ def inbox(db, owner):
             AND sender<>recipient AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=? AND h.message=m.id)
     )
     SELECT p.id,p.document FROM profiles p JOIN dialogs d ON d.peer=p.id
+    WHERE p.id NOT IN (SELECT id FROM hidden_riders)
     GROUP BY p.id ORDER BY max(d.created_at) DESC,p.id LIMIT 60"""
     return [rider_card(*row) for row in db.execute(query, (owner,) * 4)]
 
@@ -744,6 +746,7 @@ def unread_summary(db, owner):
     deliver_inbox(db, owner)
     messages = dict(db.execute("""SELECT m.sender,count(*) FROM direct_messages m
         JOIN message_receipts x ON x.message=m.id WHERE m.recipient=? AND x.read=0 AND m.sender<>m.recipient
+          AND m.sender NOT IN (SELECT id FROM hidden_riders)
           AND NOT EXISTS (SELECT 1 FROM message_hides h WHERE h.owner=m.recipient AND h.message=m.id)
         GROUP BY m.sender""", (owner,)))
     activity_count = db.execute(f"""SELECT count(*) FROM rider_alert_events e
@@ -765,11 +768,12 @@ def visible_stories(db, owner):
 
 
 def story_viewers(db, key, owner, offset, limit=30):
-    total = db.execute("SELECT count(*) FROM story_views WHERE story=? AND viewer<>?", (key, owner)).fetchone()[0]
+    total = db.execute("""SELECT count(*) FROM story_views WHERE story=? AND viewer<>?
+        AND viewer NOT IN (SELECT id FROM hidden_riders)""", (key, owner)).fetchone()[0]
     # Repeated views keep their original row, so insertion order matches first views.
     rows = db.execute("""SELECT p.id,p.document,l.viewer IS NOT NULL FROM story_views v
         JOIN profiles p ON p.id=v.viewer LEFT JOIN story_likes l ON l.story=v.story AND l.viewer=v.viewer
-        WHERE v.story=? AND v.viewer<>?
+        WHERE v.story=? AND v.viewer<>? AND v.viewer NOT IN (SELECT id FROM hidden_riders)
         ORDER BY v.rowid LIMIT ? OFFSET ?""", (key, owner, limit, offset))
     people = [dict(person=rider_card(viewer, document), liked=bool(liked)) for viewer, document, liked in rows]
     return {"people": people, "total": total, "nextOffset": offset + limit if offset + limit < total else None}
@@ -1017,6 +1021,7 @@ def top_rows(db, raw, viewer=None, requester=None):
         FROM records r JOIN profiles p ON p.id=r.owner
         LEFT JOIN record_details d ON d.owner=r.owner AND d.session_id=r.session_id
         WHERE r.started_at>=? AND r.started_at<? AND {selected} IS NOT NULL
+          AND p.id NOT IN (SELECT id FROM hidden_riders)
           AND coalesce(json_extract(p.document,'$.recordsPublic'),1)=1
           AND ((? IS NULL AND ? IS NULL) OR r.spot_id=?
                OR ((r.spot_id IS NULL OR ? IS NULL) AND r.spot_name=?))
@@ -1101,8 +1106,39 @@ def application(env, start_response):
 
     path, method = env.get("PATH_INFO", ""), env.get("REQUEST_METHOD", "")
     secure = env.get("wsgi.url_scheme") == "https" or env.get("HTTPS") == "on"
+    auth = re.fullmatch(r"Bearer ([a-fA-F0-9-]{72})", env.get("HTTP_AUTHORIZATION", ""))
+    device = hashlib.sha256(auth[1].encode("ascii")).hexdigest() if auth else None
+
+    def public_scope(db):
+        db.executescript(SCHEMA + rider_moderation.SCHEMA + rider_discovery.ACCOUNT_SCHEMA)
+        linked = db.execute("SELECT owner FROM login_devices WHERE device=?", (device,)).fetchone() if device else None
+        rider_moderation.viewer_scope(db, linked[0] if linked else device)
     if (path, method) == ("/health", "GET"):
         return send("200 OK", {"status": "ready"})
+    if secure and method == "GET" and path in ("/privacy", "/support"):
+        address = os.environ.get("RIDER_SUPPORT_EMAIL", "")
+        if not re.fullmatch(r"[A-Za-z0-9_.+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", address):
+            return send("503 Service Unavailable", {"error": "support not configured"})
+        title = "Поддержка Rider"
+        article = ("<p>Напиши нам по вопросам входа, каталок или безопасности.</p>"
+                   "<p>Пожаловаться на профиль или публикацию можно из меню в приложении. "
+                   "Удаление аккаунта находится в настройках профиля.</p>")
+        if path == "/privacy":
+            title = "Политика конфиденциальности Rider"
+            try:
+                with open(os.environ["RIDER_PRIVACY_FILE"], encoding="utf-8") as file:
+                    policy = file.read(128_001).strip()
+                if not policy or len(policy) > 128_000:
+                    raise ValueError("policy size")
+            except (KeyError, OSError, ValueError):
+                return send("503 Service Unavailable", {"error": "privacy policy not configured"})
+            article = f'<div style="white-space:pre-wrap">{escape(policy)}</div>'
+        data = (f'<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+                f'<title>{title}</title><main style="margin:2rem auto;padding:0 1rem;max-width:42rem;font:17px system-ui">'
+                f'<h1>{title}</h1>{article}<p><a href="mailto:{escape(address)}">{escape(address)}</a></p></main>').encode()
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))),
+                                  ("X-Content-Type-Options", "nosniff")])
+        return [data]
     if (path,method)==("/auth/telegram/callback","GET") and secure:
         with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
             db.executescript(rider_identity.SCHEMA)
@@ -1110,7 +1146,7 @@ def application(env, start_response):
     invite = re.fullmatch(r"/riders/([a-f0-9]{64})/invite", path)
     if invite and method == "GET" and secure:
         with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
-            db.executescript(SCHEMA)
+            public_scope(db)
             rider = db.execute("SELECT username FROM handles JOIN public_profiles ON id=owner WHERE id=?",
                                (invite[1],)).fetchone()
         if not rider:
@@ -1131,7 +1167,7 @@ def application(env, start_response):
         except ValueError:
             return send("404 Not Found", {"error": "unknown post"})
         with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
-            db.executescript(SCHEMA)
+            public_scope(db)
             row = db.execute("""SELECT r.document,p.caption,length(p.photo)>0,m.video IS NOT NULL FROM posts p JOIN public_profiles r ON r.id=p.owner LEFT JOIN post_media m ON m.post=p.id WHERE p.id=?""",
                              (post_id,)).fetchone()
         if row is None:
@@ -1165,7 +1201,7 @@ def application(env, start_response):
         video = media_path[2] == "video"
         column = "m.video" if video else "s.photo"
         with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
-            db.executescript(SCHEMA)
+            public_scope(db)
             row = db.execute(f"""SELECT {column} FROM posts s JOIN public_profiles p ON p.id=s.owner
                 LEFT JOIN post_media m ON m.post=s.id WHERE s.id=?""", (post_id,)).fetchone()
         if not row or not row[0]:
@@ -1195,10 +1231,8 @@ def application(env, start_response):
         start_response(status, headers + [("Content-Length", str(len(data)))])
         return [data if method == "GET" else b""]
 
-    auth = re.fullmatch(r"Bearer ([a-fA-F0-9-]{72})", env.get("HTTP_AUTHORIZATION", ""))
     if not auth:
         return send("401 Unauthorized", {"error": "authentication required"})
-    device = hashlib.sha256(auth[1].encode("ascii")).hexdigest()
     if (path, method) == ("/route-eta", "POST"):
         api_key = os.environ.get("RIDER_YANDEX_ROUTING_KEY")
         if not api_key:
@@ -1218,10 +1252,29 @@ def application(env, start_response):
 
     with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
         db.execute("PRAGMA foreign_keys=ON")
-        db.executescript(SCHEMA + rider_sos.SCHEMA + rider_discovery.SCHEMA + rider_discovery.ACCOUNT_SCHEMA + rider_identity.SCHEMA)
+        db.executescript(SCHEMA + rider_sos.SCHEMA + rider_discovery.SCHEMA + rider_discovery.ACCOUNT_SCHEMA
+                         + rider_identity.SCHEMA + rider_moderation.SCHEMA)
+        linked = db.execute("SELECT owner FROM login_devices WHERE device=?", (device,)).fetchone()
+        owner = linked[0] if linked else device
+        rider_moderation.viewer_scope(db, owner)
         with db:
-            linked = db.execute("SELECT owner FROM login_devices WHERE device=?", (device,)).fetchone()
-            owner = linked[0] if linked else device
+            deleting = (method == "DELETE" and path in ("/account", "/me"))
+            if rider_discovery.device_revoked(db, device):
+                if deleting and secure:
+                    return send("200 OK", {"deleted": True})
+                return send("410 Gone", {"error": "account deleted"})
+            if deleting:
+                if not secure:
+                    return send("403 Forbidden", {"error": "HTTPS required"})
+                if path == "/account":
+                    try:
+                        expected = read_json(env, 256)["profileID"]
+                    except (ValueError, TypeError, KeyError, RecursionError):
+                        return send("400 Bad Request", {"error": "confirm the account to delete"})
+                    if expected != owner:
+                        return send("409 Conflict", {"error": "account changed"})
+                status, result = rider_discovery.delete_account(db, device, owner)
+                return send(status, result)
             if path == "/account" or path.startswith("/account/"):
                 if not secure:
                     return send("403 Forbidden", {"error":"HTTPS required"})
@@ -1237,9 +1290,27 @@ def application(env, start_response):
                     status, result = rider_discovery.account(db, owner, device, path, method, raw, env.get("REMOTE_ADDR", ""))
                     if path=="/account" and method=="GET":
                         result["methods"].update({name:True for name,on in rider_identity.available().items() if on})
+                        result["informationPublished"] = bool(os.environ.get("RIDER_SUPPORT_EMAIL") and os.environ.get("RIDER_PRIVACY_FILE"))
                     return send(status, result)
                 except (ValueError, TypeError, RecursionError):
                     return send("400 Bad Request", {"error":"invalid account request"})
+            if path != "/registration" or method != "GET":
+                if db.execute("SELECT 1 FROM rider_suspensions WHERE owner=?", (owner,)).fetchone():
+                    return send("403 Forbidden", {"error": "account suspended"})
+                if os.environ.get("RIDER_REQUIRE_SIGN_IN") == "1" and not db.execute(
+                        "SELECT 1 FROM login_contacts WHERE owner=?", (owner,)).fetchone():
+                    return send("403 Forbidden", {"error": "sign in first"})
+            if path.startswith("/safety/"):
+                if not secure:
+                    return send("403 Forbidden", {"error": "HTTPS required"})
+                try:
+                    raw = read_json(env, 4096) if method == "POST" else {}
+                    status, result = rider_moderation.handle(db, owner, path, method, raw)
+                    return send(status, result)
+                except (ValueError, TypeError, AttributeError, RecursionError):
+                    return send("400 Bad Request", {"error": "invalid safety request"})
+            if (chat := re.match(r"/messages/([0-9a-f]{64})(?:/|$)", path)) and rider_moderation.hidden(db, chat[1]):
+                return send("404 Not Found", {"error": "unknown chat"})
             if path.startswith("/people/"):
                 try:
                     raw = read_json(env, 22000) if method in ("POST", "PATCH", "PUT") else {}
@@ -1258,6 +1329,8 @@ def application(env, start_response):
                 return send("200 OK", result) if result is not None else send("404 Not Found", {"error": "unknown rider"})
             if (path, method) == ("/membership", "PUT"):
                 db.execute("BEGIN IMMEDIATE")
+                if rider_discovery.device_revoked(db, device):
+                    return send("410 Gone", {"error": "account deleted"})
                 if not db.execute("SELECT 1 FROM profiles WHERE id=?", (owner,)).fetchone():
                     tag = "rider_" + owner[:12]
                     suffix = 0
@@ -1276,6 +1349,8 @@ def application(env, start_response):
                     doc.get("name") == "Райдер" and (doc.get("username") or "").startswith("rider_" + owner[:12])
                     and not doc.get("publicProfile")))
                 verified = db.execute("SELECT 1 FROM login_contacts WHERE owner=?", (owner,)).fetchone() is not None
+                if os.environ.get("RIDER_REQUIRE_SIGN_IN") == "1" and not verified:
+                    pending = True
                 return send("200 OK", {"required": pending, "verified": verified, "profileID": owner if doc else None,
                                        "name": doc.get("name"), "username": doc.get("username"),
                                        "profileSetupPending": doc.get("profileSetupPending", False),
@@ -1311,7 +1386,11 @@ def application(env, start_response):
                         raise ValueError("password sign-in is unavailable")
                 except (ValueError, TypeError, OverflowError, RecursionError):
                     return send("400 Bad Request", {"error": "invalid profile"})
+                if not rider_moderation.text_allowed(doc["name"], doc.get("bio"), doc.get("username")):
+                    return send("422 Unprocessable Content", {"error": "text rejected by moderation"})
                 db.execute("BEGIN IMMEDIATE")
+                if rider_discovery.device_revoked(db, device):
+                    return send("410 Gone", {"error": "account deleted"})
                 previous = db.execute("SELECT document FROM profiles WHERE id=?", (owner,)).fetchone()
                 old = json.loads(previous[0]) if previous else {}
                 if path == "/registration" and old and not old.get("onboardingPending", (
@@ -1407,17 +1486,6 @@ def application(env, start_response):
                             ON CONFLICT(owner) DO UPDATE SET document=excluded.document""",
                             (owner, json.dumps(public_rides)))
                 return send("200 OK", season_credit(db, owner, year, start, end))
-            elif (path, method) == ("/me", "DELETE"):
-                db.execute("DELETE FROM follows WHERE owner=?", (owner,))
-                db.execute("DELETE FROM identity_returns WHERE state IN (SELECT state FROM identity_challenges WHERE owner=? OR device=?)", (owner,device))
-                db.execute("DELETE FROM identity_challenges WHERE owner=? OR device=?", (owner,device))
-                db.execute("DELETE FROM login_security WHERE owner=?", (owner,))
-                db.execute("DELETE FROM login_mfa_pending WHERE owner=? OR device=?", (owner,device))
-                db.execute("DELETE FROM login_resets WHERE owner=? OR device=?", (owner,device))
-                db.execute("DELETE FROM login_contacts WHERE owner=?", (owner,))
-                db.execute("DELETE FROM login_challenges WHERE device=? OR device IN (SELECT device FROM login_devices WHERE owner=?)", (device,owner))
-                db.execute("DELETE FROM login_devices WHERE owner=?", (owner,))
-                db.execute("DELETE FROM profiles WHERE id=?", (owner,))
             elif path.startswith("/follow/") and method in ("PUT", "DELETE"):
                 target = path.removeprefix("/follow/")
                 db.execute("BEGIN IMMEDIATE")
@@ -1503,6 +1571,8 @@ def application(env, start_response):
                             raise ValueError("no story media")
                     except (ValueError, TypeError, RecursionError):
                         return send("400 Bad Request", {"error": "invalid story"})
+                    if not rider_moderation.text_allowed(caption):
+                        return send("422 Unprocessable Content", {"error": "text rejected by moderation"})
                     db.execute("BEGIN IMMEDIATE")
                     if not db.execute("SELECT 1 FROM public_profiles WHERE id=?", (owner,)).fetchone():
                         return send("403 Forbidden", {"error": "publish a profile first"})
@@ -1616,11 +1686,13 @@ def application(env, start_response):
                         return send("200 OK", {"sent": True})
                     if source is None:
                         return send("404 Not Found", {"error": "unknown message"})
-                    if not db.execute("SELECT 1 FROM profiles WHERE id=?", (recipient,)).fetchone():
+                    if rider_moderation.hidden(db, recipient) or not db.execute("SELECT 1 FROM profiles WHERE id=?", (recipient,)).fetchone():
                         return send("404 Not Found", {"error": "unknown recipient"})
                     if recipient != owner and not db.execute("SELECT 1 FROM public_profiles WHERE id=?", (owner,)).fetchone():
                         return send("403 Forbidden", {"error": "publish a profile first"})
                     _, body, post = source
+                    if not rider_moderation.text_allowed(body):
+                        return send("422 Unprocessable Content", {"error": "text rejected by moderation"})
                     if post and not feed(db, owner, "single", post):
                         return send("404 Not Found", {"error": "unknown post"})
                     db.execute("INSERT INTO direct_messages VALUES (?,?,?,?,?,?)",
@@ -1707,7 +1779,11 @@ def application(env, start_response):
                             raise ValueError("invalid message length")
                     except (ValueError, TypeError, RecursionError):
                         return send("400 Bad Request", {"error": "invalid message"})
+                    if not rider_moderation.text_allowed(body):
+                        return send("422 Unprocessable Content", {"error": "text rejected by moderation"})
                     db.execute("BEGIN IMMEDIATE")
+                    if rider_moderation.hidden(db, peer):
+                        return send("404 Not Found", {"error": "unknown chat"})
                     if peer != owner and not db.execute("SELECT 1 FROM public_profiles WHERE id=?", (owner,)).fetchone():
                         return send("403 Forbidden", {"error": "publish a profile first"})
                     if not db.execute("SELECT 1 FROM profiles WHERE id=?", (peer,)).fetchone():
@@ -1804,6 +1880,8 @@ def application(env, start_response):
                             raise ValueError("invalid comment length")
                 except (ValueError, RecursionError):
                     return send("400 Bad Request", {"error": "invalid comment"})
+                if method == "PUT" and not rider_moderation.text_allowed(body):
+                    return send("422 Unprocessable Content", {"error": "text rejected by moderation"})
                 if method != "GET":
                     db.execute("BEGIN IMMEDIATE")
                 if not db.execute("SELECT 1 FROM posts s JOIN public_profiles p ON p.id=s.owner WHERE s.id=?", (post_id,)).fetchone():
@@ -1869,6 +1947,8 @@ def application(env, start_response):
                 if db.execute("SELECT 1 FROM reposts WHERE id=?", (post_id,)).fetchone():
                     return send("409 Conflict", {"error": "post ID is taken"})
                 caption, location, image, equipment, section, video = fields
+                if not rider_moderation.text_allowed(caption):
+                    return send("422 Unprocessable Content", {"error": "text rejected by moderation"})
                 affected = db.execute("""INSERT INTO posts VALUES (?,?,?,?,?,?)
                     ON CONFLICT(id) DO UPDATE SET caption=excluded.caption,location=excluded.location,photo=excluded.photo
                     WHERE posts.owner=excluded.owner""", (post_id, owner, time.time(), caption, location, image))

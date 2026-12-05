@@ -1176,6 +1176,8 @@ private struct RiderCommentsView: View {
                         }
                         .accessibilityLabel("Действия с комментарием")
                         .disabled(sending)
+                    } else {
+                        RiderSafetyMenu(target: RiderReportTarget("comment", comment.id))
                     }
                 }
                 if let recipient = comment.replyName {
@@ -1288,6 +1290,9 @@ private struct RiderCommentsView: View {
             } catch RiderCommunity.Rejection.forbidden {
                 onFailure?()
                 error = "Опубликуй профиль во вкладке «Райдер», чтобы комментировать."
+            } catch RiderCommunity.Rejection.moderated {
+                onFailure?()
+                error = RiderCommunity.Rejection.moderated.localizedDescription
             } catch {
                 onFailure?()
                 self.error = "Не удалось сохранить изменение. Попробуй ещё раз."
@@ -1527,6 +1532,8 @@ struct RiderPostComposer: View {
                 dismiss()
             } catch RiderCommunity.Rejection.forbidden {
                 self.error = "Включи «Публичный профиль» в настройках Rider, чтобы публиковать."
+            } catch RiderCommunity.Rejection.moderated {
+                self.error = RiderCommunity.Rejection.moderated.localizedDescription
             } catch {
                 if social.posts.contains(where: { $0.id == post.id }) {
                     onSaved?()
@@ -1615,6 +1622,10 @@ struct RiderFeedView: View {
             }
         }
         .task(id: selection) { await load(selection) }
+        .onReceive(NotificationCenter.default.publisher(for: RiderSafetyMenu.blocksChanged)) { _ in
+            entries.removeAll()
+            Task { await load(selection) }
+        }
     }
 
     private func feedPage(_ feed: Feed) -> some View {
@@ -1852,6 +1863,7 @@ struct RiderFeedCard: View {
                 .disabled(changingFollow)
                 .accessibilityLabel(following ? "Отписаться" : "Подписаться")
                 .accessibilityAddTraits(following ? .isSelected : [])
+                RiderSafetyMenu(target: RiderReportTarget("post", post.id))
             }
             if editable && !embedded && post.publicationSection == .journal {
                 Menu {
@@ -2605,6 +2617,7 @@ private struct RiderThreadPositionKey: PreferenceKey {
 struct RiderThreadView: View {
     @EnvironmentObject private var social: RiderSocialStore
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dismiss) private var dismiss
     @AppStorage("rider.accountID") private var accountID = ""
     let peer: RiderPerson
     @StateObject private var playback = RiderChatPlayer()
@@ -2619,6 +2632,7 @@ struct RiderThreadView: View {
     @State private var messageRevision = 0
     @State private var reactionTarget: RiderMessage?
     @State private var emojiTarget: RiderMessage?
+    @State private var reportTarget: RiderReportTarget?
     @State private var forwarding: RiderForwardSelection?
     @State private var selected: Set<UUID> = []
     @State private var selecting = false
@@ -2739,6 +2753,11 @@ struct RiderThreadView: View {
         .toolbarBackground(Color(uiColor: .systemBackground), for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
+            if !isFavorites {
+                ToolbarItem(placement: .topBarTrailing) {
+                    RiderSafetyMenu(target: RiderReportTarget("profile", peer.id), rider: peer.id) { dismiss() }
+                }
+            }
             ToolbarItem(placement: .principal) {
                 if isFavorites {
                     Label("Избранное", systemImage: "bookmark.fill").font(.subheadline.bold())
@@ -2774,6 +2793,7 @@ struct RiderThreadView: View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { emojiTarget = nil } } }
             }
         }
+        .sheet(item: $reportTarget) { RiderReportSheet(target: $0) }
         .sheet(item: $forwarding) { selection in
             NavigationStack {
                 RiderInboxView(forwarding: selection, onSent: { _ in
@@ -3333,6 +3353,12 @@ struct RiderThreadView: View {
                             reactionTarget = nil
                         }
                     }
+                    if !current.mine && current.actionsAvailable == true {
+                        messageAction("Пожаловаться", icon: "flag") {
+                            reactionTarget = nil
+                            reportTarget = RiderReportTarget("message", current.id)
+                        }
+                    }
                     if current.actionsAvailable == true {
                         messageAction(current.pinned == true ? "Открепить" : "Закрепить", icon: "pin") {
                             reactionTarget = nil
@@ -3593,6 +3619,15 @@ struct RiderThreadView: View {
             } catch RiderCommunity.Rejection.forbidden {
                 if upload == nil { failedText = TextDelivery(id: id, text: body, replyTo: replyID) }
                 error = "Сначала опубликуй профиль во вкладке «Райдер»."
+            } catch RiderCommunity.Rejection.moderated {
+                if upload == nil {
+                    if draft.isEmpty { draft = body }
+                    failedText = nil
+                } else {
+                    pending = nil
+                    if let file { try? removePendingFile(file) }
+                }
+                error = RiderCommunity.Rejection.moderated.localizedDescription
             } catch {
                 if upload == nil { failedText = TextDelivery(id: id, text: body, replyTo: replyID) }
                 self.error = upload == nil ? "Не удалось отправить сообщение. Попробуй ещё раз."

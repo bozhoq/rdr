@@ -22,10 +22,12 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>RiderProfileServer</key>
+	<string>$(RIDER_PROFILE_SERVER)</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Геопозиция нужна, чтобы записывать маршрут, дистанцию и скорость во время кайт-сессии, в том числе при блокировке экрана.</string>
+	<string>Геопозиция нужна для записи маршрута каталки, поиска ближайших спотов и передачи координат райдерам поблизости при использовании SOS.</string>
 	<key>NSMotionUsageDescription</key>
-	<string>Данные движения iPhone нужны для записи кайт-сессии и разработки измерения прыжков.</string>
+	<string>Датчики движения iPhone помогают распознавать прыжки и считать их высоту и время в воздухе во время каталки.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

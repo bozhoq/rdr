@@ -6,14 +6,16 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import patch
+from urllib.error import URLError
 from uuid import UUID
 
 import rider_community as service
 import rider_sos
 import rider_discovery
 import rider_demo
+import rider_identity
 import hashlib
 
 
@@ -125,7 +127,7 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(self.ranking(2026), [])
         self.stats([self.ride], expect=409)
         self.call("DELETE", "/me", self.me)
-        self.call("GET", "/statistics", self.me, expect=403)
+        self.call("GET", "/statistics", self.me, expect=410)
 
     def test_scoring_threshold_legacy_and_points_above_s(self):
         self.publish(self.me, "rider")
@@ -397,6 +399,143 @@ class CommunityTests(unittest.TestCase):
         self.assertEqual(self.call("GET", "/people/alerts", self.me), [])
         self.call("PUT", "/posts/" + post, self.me, dict(body, caption="Без упоминания"))
         self.assertEqual(self.call("GET", "/activity", self.audience), [])
+
+    def test_apple_link_uses_stable_profile_and_revokes_all_devices_on_deletion(self):
+        self.enterContext(patch.object(rider_identity, "apple_ready", return_value=True))
+        verify = self.enterContext(patch.object(rider_identity, "apple_subject", return_value=("apple-subject", "Райдер", b"encrypted")))
+        self.assertTrue(self.call("GET", "/account", self.me)["methods"]["apple"])
+        owner = self.publish(self.me, "existing_rider")["mine"]["id"]
+        recipient = self.publish("c" * 72, "another_rider")["mine"]["id"]
+        post = str(UUID(int=310))
+        self.call("PUT", "/posts/" + post, self.me, {"id": post, "section": "journal", "caption": "Каталка"})
+        message = str(UUID(int=311))
+        self.call("PUT", f"/messages/{recipient}/{message}", self.me, {"text": "Привет"})
+
+        def start(device, intent):
+            return self.call("POST", "/account/identity/start", device, {"provider": "apple", "intent": intent})
+
+        def finish(device, challenge, expect=200):
+            return self.call("POST", "/account/identity/finish", device,
+                             {"provider": "apple", "state": challenge["state"]}, expect=expect)
+
+        challenge = start(self.me, "link")
+        finish(self.audience, challenge, 403)
+        self.assertEqual(finish(self.me, challenge)["step"], "complete")
+        self.assertEqual(verify.call_args.args[1], challenge["nonce"])
+        finish(self.me, challenge, 403)
+        finish(self.audience, start(self.audience, "login"))
+        self.assertEqual(self.call("GET", "/registration", self.audience)["profileID"], owner)
+        self.assertEqual(self.call("DELETE", "/account", self.audience, {"profileID": recipient}, expect=409)["error"], "account changed")
+        for device in (self.audience, self.me):
+            self.assertTrue(self.call("DELETE", "/account", device, {"profileID": owner})["deleted"])
+            self.call("GET", "/registration", device, expect=410)
+            self.call("PUT", "/me", device, {}, expect=410)
+        self.call("GET", "/riders/existing_rider", "c" * 72, expect=404)
+        self.assertEqual(self.call("GET", "/messages", "c" * 72), [])
+        self.assertEqual(self.call("GET", "/feed/recommended", "c" * 72), [])
+        with closing(sqlite3.connect(os.environ["RIDER_DB"])) as db:
+            self.assertEqual(db.execute("SELECT token FROM apple_revocations").fetchall(), [(b"encrypted",)])
+            self.assertEqual(db.execute("SELECT count(*) FROM apple_credentials").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM login_contacts").fetchone()[0], 0)
+        finish("d" * 72, start("d" * 72, "login"), 503)
+        with closing(sqlite3.connect(os.environ["RIDER_DB"])) as db, \
+                patch.object(rider_identity, "apple_cipher") as cipher, \
+                patch.object(rider_identity, "apple_request", side_effect=[URLError("offline"), None]) as revoke:
+            cipher.return_value.decrypt.return_value = b"test-refresh"
+            rider_identity.revoke_pending(db)
+            rider_identity.revoke_pending(db)
+            self.assertEqual(revoke.call_count, 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM apple_revocations").fetchone()[0], 1)
+            self.now += 301
+            rider_identity.revoke_pending(db)
+            revoke.assert_called_with("revoke", {"token": "test-refresh", "token_type_hint": "refresh_token"})
+            self.assertEqual(db.execute("SELECT count(*) FROM apple_revocations").fetchone()[0], 0)
+        new_device = "d" * 72
+        finish(new_device, start(new_device, "login"))
+        self.assertNotEqual(self.call("GET", "/registration", new_device)["profileID"], owner)
+
+    def test_apple_identity_requires_signed_nonce_and_matching_exchange(self):
+        import jwt
+        from cryptography.fernet import Fernet
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        signer = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_key = jwt.PyJWK.from_dict({**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(signer.public_key())), "kid": "test-key"})
+        self.enterContext(patch.object(rider_identity, "signing_keys", return_value=[public_key]))
+        cipher = Fernet.generate_key().decode()
+        self.enterContext(patch.dict(os.environ, {"RIDER_APPLE_CLIENT_ID": "test.rider", "RIDER_APPLE_TOKEN_KEY": cipher}))
+        wall_time = int(datetime.now(timezone.utc).timestamp())
+        claims = dict(iss=rider_identity.APPLE, aud="test.rider", sub="opaque-apple-id", nonce="correct",
+                      iat=wall_time, exp=wall_time + 120)
+
+        def token(**overrides):
+            return jwt.encode(dict(claims, **overrides), signer, algorithm="RS256", headers={"kid": "test-key"})
+
+        exchange = self.enterContext(patch.object(rider_identity, "apple_request", return_value={
+            "id_token": token(), "refresh_token": "test-refresh"}))
+        body = dict(code="test-code", identityToken=token(), name="Тест")
+        for invalid in (token(nonce="wrong"), token(aud="wrong"), token(exp=wall_time - 60)):
+            with self.assertRaises(ValueError):
+                rider_identity.apple_subject(dict(body, identityToken=invalid), "correct")
+        exchange.assert_not_called()
+        subject, name, encrypted = rider_identity.apple_subject(body, "correct")
+        self.assertEqual((subject, name), ("opaque-apple-id", "Тест"))
+        self.assertEqual(Fernet(cipher.encode()).decrypt(encrypted), b"test-refresh")
+        exchange.return_value["id_token"] = token(sub="different-user")
+        with self.assertRaises(ValueError):
+            rider_identity.apple_subject(body, "correct")
+
+    def test_reports_and_blocks_are_scoped_to_the_member(self):
+        author = self.publish(self.me, "material_author")["mine"]["id"]
+        reader = self.publish(self.audience, "material_reader")["mine"]["id"]
+        stranger = "c" * 72
+        self.publish(stranger, "unrelated_rider")
+        post, comment, message = (str(UUID(int=index)) for index in range(320, 323))
+        story = str(UUID(int=323))
+        self.call("PUT", "/posts/" + post, self.me, {"id": post, "section": "journal", "caption": "Каталка", "photo": "/9j/2Q=="})
+        self.call("PUT", f"/posts/{post}/comments/{comment}", self.me, {"text": "О ветре"})
+        self.call("PUT", "/stories/" + story, self.me, {"id": story, "caption": "История", "photo": "/9j/2Q=="})
+        self.call("PUT", f"/messages/{reader}/{message}", self.me, {"text": "Привет"})
+        report = dict(kind="message", subject=message, reason="abuse", detail="")
+        self.call("POST", "/safety/reports", stranger, report, expect=404)
+        self.call("POST", "/safety/reports", self.me, report, expect=404)
+        for kind, key in (("message", message), ("profile", author), ("post", post), ("comment", comment), ("story", story)):
+            for _ in range(2):
+                self.assertTrue(self.call("POST", "/safety/reports", self.audience,
+                                         dict(report, kind=kind, subject=key))["reported"])
+        with closing(sqlite3.connect(os.environ["RIDER_DB"])) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM rider_reports WHERE status='pending'").fetchone()[0], 5)
+        self.call("PUT", "/follow/" + author, self.audience)
+        self.call("PUT", "/safety/blocks/" + author, self.audience)
+        self.assertEqual([member["id"] for member in self.call("GET", "/safety/blocks", self.audience)], [author])
+        self.assertEqual(self.call("GET", "/safety/blocks", self.me), [])
+        self.call("GET", "/riders/material_author", self.audience, expect=404)
+        self.call("GET", "/riders/material_reader", self.me, expect=404)
+        self.assertEqual(self.call("POST", "/people/search", self.audience, {"query": "material_author"})["people"], [])
+        self.assertEqual(self.call("GET", "/stories", self.audience), [])
+        self.assertEqual(self.call("GET", "/feed/recommended", self.audience), [])
+        self.call("GET", f"/posts/{post}/photo", self.audience, expect=404)
+        self.assertEqual(self.call("GET", "/messages", self.audience), [])
+        self.call("PUT", f"/messages/{reader}/{UUID(int=324)}", self.me, {"text": "Заблокировано"}, expect=404)
+        self.call("GET", "/riders/material_author", stranger)
+        self.call("DELETE", "/safety/blocks/" + author, self.audience)
+        self.call("GET", "/riders/material_author", self.audience)
+        self.assertEqual(self.call("GET", "/riders/me/following", self.audience), [])
+
+    def test_moderation_filters_writes_and_support_requires_real_configuration(self):
+        rider = self.publish(self.me, "first_rider")["mine"]["id"]
+        self.publish(self.audience, "second_rider")
+        key = str(UUID(int=330))
+        self.call("PUT", f"/messages/{rider}/{key}", self.audience, {"text": "I WILL KILL YOU"}, expect=422)
+        self.call("PUT", f"/posts/{key}", self.me, {"id": key, "section": "journal", "caption": "Убью\u200b тебя"}, expect=422)
+        self.call("PUT", f"/stories/{key}", self.me, {"id": key, "caption": "Убей себя", "photo": "/9j/2Q=="}, expect=422)
+        self.call("GET", "/support", self.me, expect=503)
+        filename = os.path.join(os.path.dirname(os.environ["RIDER_DB"]), "privacy.txt")
+        with open(filename, "w", encoding="utf-8") as file:
+            file.write("Проверка <script>")
+        with patch.dict(os.environ, {"RIDER_SUPPORT_EMAIL": "help@rider.example", "RIDER_PRIVACY_FILE": filename}):
+            self.assertIn(b"help@rider.example", self.call("GET", "/support", self.me, raw=True))
+            self.assertIn(b"&lt;script&gt;", self.call("GET", "/privacy", self.me, raw=True))
 
     def test_demo_alert_delivery_and_preferences(self):
         recipient = self.publish(self.me, "recipient")["mine"]["id"]

@@ -109,6 +109,36 @@ enum RiderLocalAccount {
             defaults.removeObject(forKey: key)
         }
     }
+
+    @MainActor static func erase(_ id: String) throws {
+        guard id.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        let defaults = UserDefaults.standard
+        let base = URL.applicationSupportDirectory
+        let personalRoot = base.appendingPathComponent("RiderAccounts", isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+        let usesLegacyFolder = defaults.string(forKey: "rider.legacyAccountID") == id
+        let folders = usesLegacyFolder ? ["Sessions", "RiderPosts", "PendingMessages"].map {
+            base.appendingPathComponent($0, isDirectory: true)
+        } + [personalRoot] : [personalRoot]
+        let oldChatCache = FileManager.default.temporaryDirectory.appendingPathComponent("rider-chat", isDirectory: true)
+        for folder in folders + [oldChatCache] {
+            do { try FileManager.default.removeItem(at: folder) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile {}
+        }
+        try forget(id)
+        try RiderCommunity.clearDeviceCredential()
+        defaults.removeObject(forKey: "rider.profileSetupOffered." + id)
+        for key in ["rider.gearPresets", "rider.sessionSetup", "rider.spots", "rider.favoriteSpots",
+                    "rider.analytics.pinnedCards", "rider.localShakas", "rider.sos.outgoing." + id] {
+            defaults.removeObject(forKey: key)
+        }
+        if usesLegacyFolder { defaults.set("", forKey: "rider.legacyAccountID") }
+        defaults.removeObject(forKey: "rider.accountID")
+        RiderSOSService.shared.resetAccount()
+        markSignedOut()
+    }
 }
 
 @main
@@ -170,6 +200,12 @@ struct SessionApp: App {
                 .onChange(of: needsSignIn) { _, _ in
                     if connectionAvailable == false { enterLocalRecording() }
                 }
+                .onChange(of: accountID) { _, value in
+                    if value.isEmpty {
+                        recorder = SessionRecorder(root: RiderLocalAccount.directory("Sessions"))
+                        recorder.connectionChanged(connectionAvailable)
+                    }
+                }
                 .task {
                     guard RiderCommunity.endpoint != nil else { return }
                     await monitorConnection()
@@ -191,17 +227,24 @@ struct SessionApp: App {
                     }
                 }
                 .task(id: scenePhase == .active && !needsSignIn && !recordingOffline) {
-                    guard scenePhase == .active, !needsSignIn, !recordingOffline, RiderCommunity.endpoint != nil,
-                          !registrationComplete || accountID.isEmpty else { return }
+                    guard scenePhase == .active, !needsSignIn, !recordingOffline, RiderCommunity.endpoint != nil else { return }
+                    let alreadySignedIn = registrationComplete && !accountID.isEmpty
                     for attempt in 0..<3 {
                         do {
                             let status: RiderCommunity.Registration = try await RiderCommunity.decode("registration")
                             guard !Task.isCancelled, !needsSignIn else { return }
                             if status.required { needsSignIn = true }
-                            else { activate(status) }
+                            else if !alreadySignedIn { activate(status) }
+                            return
+                        } catch RiderCommunity.Rejection.accountDeleted {
+                            guard !Task.isCancelled else { return }
+                            if !accountID.isEmpty, recorder.live == nil, recorder.analyzingSessionID == nil {
+                                try? RiderLocalAccount.erase(accountID)
+                            }
                             return
                         } catch {
                             guard !Task.isCancelled else { return }
+                            if alreadySignedIn { return }
                             if Self.isUnreachable(error) {
                                 enterLocalRecording()
                                 return

@@ -1,4 +1,4 @@
-"""Telegram OpenID Connect with a server-side return for the mobile app."""
+"""Identity providers for native Apple sign-in and the Telegram return flow."""
 import base64
 import gzip
 import hashlib
@@ -23,12 +23,23 @@ CREATE TABLE IF NOT EXISTS identity_challenges(
 CREATE INDEX IF NOT EXISTS identity_expiry ON identity_challenges(expires);
 CREATE INDEX IF NOT EXISTS identity_state ON identity_challenges(state);
 CREATE TABLE IF NOT EXISTS identity_returns(state TEXT PRIMARY KEY, code TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS apple_credentials(owner TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+ token BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS apple_revocations(id TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE,
+ token BLOB NOT NULL, retry_at INTEGER NOT NULL);
 """
 TELEGRAM = "https://oauth.telegram.org"
+APPLE = "https://appleid.apple.com"
+
+
+def apple_ready():
+    return all(os.environ.get("RIDER_APPLE_" + part) for part in
+               ("CLIENT_ID", "TEAM_ID", "KEY_ID", "KEY_FILE", "TOKEN_KEY"))
 
 def available():
     callback = urlsplit(os.environ.get("RIDER_TELEGRAM_CALLBACK", ""))
     return {
+        "apple": apple_ready(),
         "telegram": bool(os.environ.get("RIDER_TELEGRAM_CLIENT_ID") and os.environ.get("RIDER_TELEGRAM_CLIENT_SECRET")
                          and callback.scheme == "https" and callback.hostname and callback.path == "/auth/telegram/callback"
                          and not (callback.query or callback.fragment or callback.username or callback.password)),
@@ -94,8 +105,94 @@ def provider_json(request):
 @lru_cache(maxsize=4)
 def signing_keys(provider, minute):
     import jwt
-    uri = TELEGRAM+"/.well-known/jwks.json"
+    uri = APPLE + "/auth/keys" if provider == "apple" else TELEGRAM + "/.well-known/jwks.json"
     return jwt.PyJWKSet.from_dict(provider_json(Request(uri))).keys
+
+
+def apple_request(path, fields):
+    import jwt
+
+    client = os.environ["RIDER_APPLE_CLIENT_ID"]
+    now = int(time.time())
+    with open(os.environ["RIDER_APPLE_KEY_FILE"], "rb") as key:
+        secret = jwt.encode(dict(iss=os.environ["RIDER_APPLE_TEAM_ID"], sub=client, aud=APPLE,
+                                 iat=now, exp=now + 300), key.read(), algorithm="ES256",
+                            headers={"kid": os.environ["RIDER_APPLE_KEY_ID"]})
+    request = Request(APPLE + "/auth/" + path,
+                      data=urlencode(dict(client_id=client, client_secret=secret, **fields)).encode())
+    if path == "revoke":
+        with build_opener(NoProviderRedirect).open(request, timeout=8):
+            return
+    return provider_json(request)
+
+
+def apple_claims(token):
+    import jwt
+
+    if not isinstance(token, str) or not 0 < len(token) <= 16384:
+        raise ValueError("identity token")
+    try:
+        header = jwt.get_unverified_header(token)
+        if header.get("alg") != "RS256" or not isinstance(header.get("kid"), str):
+            raise ValueError("signature algorithm")
+        key = next((key for key in signing_keys("apple", int(time.monotonic() // 60))
+                    if key.key_id == header["kid"] and key.key_type == "RSA"
+                    and key.public_key_use in ("sig", None)), None)
+        if key is None:
+            raise ValueError("signature key")
+        claims = jwt.decode(token, key.key, algorithms=["RS256"], issuer=APPLE,
+                            audience=os.environ["RIDER_APPLE_CLIENT_ID"],
+                            options={"require": ["iss", "sub", "aud", "iat", "exp"]}, leeway=30)
+    except jwt.PyJWTError as error:
+        raise ValueError("invalid Apple identity") from error
+    if not isinstance(claims["sub"], str) or not 0 < len(claims["sub"]) <= 255:
+        raise ValueError("invalid Apple subject")
+    return claims
+
+
+def apple_cipher():
+    from cryptography.fernet import Fernet
+
+    return Fernet(os.environ["RIDER_APPLE_TOKEN_KEY"].encode())
+
+
+def apple_subject(raw, nonce):
+    claims = apple_claims(raw.get("identityToken"))
+    if claims.get("nonce") != nonce:
+        raise ValueError("invalid Apple nonce")
+    code = raw.get("code")
+    if not isinstance(code, str) or not 0 < len(code) <= 2048:
+        raise ValueError("authorization code")
+    result = apple_request("token", dict(grant_type="authorization_code", code=code))
+    exchanged = apple_claims(result["id_token"])
+    if exchanged["sub"] != claims["sub"] or exchanged.get("nonce", nonce) != nonce:
+        raise ValueError("authorization code does not match identity")
+    refresh = result["refresh_token"]
+    if not isinstance(refresh, str) or not 0 < len(refresh) <= 8192:
+        raise ValueError("refresh token")
+    name = raw.get("name")
+    return claims["sub"], (name.strip()[:50] or "Райдер") if isinstance(name, str) else "Райдер", apple_cipher().encrypt(refresh.encode())
+
+
+def revoke_pending(db):
+    if not apple_ready():
+        return
+    now = int(time.time())
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT id,token FROM apple_revocations WHERE retry_at<=? ORDER BY retry_at LIMIT 1", (now,)).fetchone()
+        if row:
+            db.execute("UPDATE apple_revocations SET retry_at=? WHERE id=?", (now + 300, row[0]))
+    if not row:
+        return
+    from cryptography.fernet import InvalidToken
+
+    try:
+        apple_request("revoke", dict(token=apple_cipher().decrypt(row[1]).decode(), token_type_hint="refresh_token"))
+    except (URLError, OSError, KeyError, ValueError, InvalidToken):
+        return
+    with db:
+        db.execute("DELETE FROM apple_revocations WHERE id=?", (row[0],))
 
 
 def subject(provider, raw, nonce, verifier):
@@ -132,9 +229,12 @@ def subject(provider, raw, nonce, verifier):
     return sub, (name.strip()[:50] or "Райдер") if isinstance(name,str) else "Райдер"
 
 def handle(db, device, path, raw, ip):
-    if raw.get("provider") != "telegram" or not available()["telegram"]:
+    provider = raw.get("provider")
+    if provider not in ("telegram", "apple") or not available()[provider]:
         return "503 Service Unavailable", {"error":"provider unavailable"}
     db.execute("BEGIN IMMEDIATE")
+    if accounts.device_revoked(db, device):
+        return "410 Gone", {"error": "account deleted"}
 
     def current_owner():
         row = db.execute("SELECT owner FROM login_devices WHERE device=?", (device,)).fetchone()
@@ -151,11 +251,14 @@ def handle(db, device, path, raw, ip):
         key = accounts.secret_key(db)
         if not accounts.spend(db,[("oidc:device:"+device,60,1,3600),("oidc:ip:"+accounts.sealed(key,ip),300,1,3600)],stamp):
             return "429 Too Many Requests", {"error":"try later"}
-        db.execute("DELETE FROM identity_returns WHERE state IN (SELECT state FROM identity_challenges WHERE expires<=? OR device=?)", (stamp,device))
-        db.execute("DELETE FROM identity_challenges WHERE expires<=? OR device=?", (stamp,device))
+        expired_or_replaced = "expires<=? OR (device=? AND provider=?)"
+        db.execute(f"DELETE FROM identity_returns WHERE state IN (SELECT state FROM identity_challenges WHERE {expired_or_replaced})", (stamp,device,provider))
+        db.execute(f"DELETE FROM identity_challenges WHERE {expired_or_replaced}", (stamp,device,provider))
         state,nonce,verifier = (secrets.token_urlsafe(32) for _ in range(3))
         db.execute("INSERT INTO identity_challenges VALUES(?,?,?,?,?,?,?,?)",
-                   (device,"telegram",state,owner,intent,nonce,verifier,stamp+600))
+                   (device,provider,state,owner,intent,nonce,verifier,stamp+600))
+        if provider == "apple":
+            return "200 OK", dict(state=state, nonce=nonce)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         url = TELEGRAM+"/auth?"+urlencode(dict(client_id=os.environ["RIDER_TELEGRAM_CLIENT_ID"],
             redirect_uri=os.environ["RIDER_TELEGRAM_CALLBACK"],response_type="code",scope="openid profile",state=state,
@@ -167,25 +270,33 @@ def handle(db, device, path, raw, ip):
         raise ValueError("state")
     row = db.execute("""SELECT intent,nonce,verifier,code FROM identity_challenges
         LEFT JOIN identity_returns USING(state)
-        WHERE device=? AND provider='telegram' AND owner=? AND state=? AND expires>?""",
-        (device,owner,state,stamp)).fetchone()
+        WHERE device=? AND provider=? AND owner=? AND state=? AND expires>?""",
+        (device,provider,owner,state,stamp)).fetchone()
     if not row:
         return "403 Forbidden",{"error":"start again"}
     intent,nonce,verifier,code = row
-    if code is None:
+    if provider == "telegram" and code is None:
         return "200 OK",{"step":"pending"}
     db.execute("DELETE FROM identity_returns WHERE state=?", (state,))
-    db.execute("DELETE FROM identity_challenges WHERE device=? AND provider='telegram'", (device,))
+    db.execute("DELETE FROM identity_challenges WHERE device=? AND provider=?", (device,provider))
     db.commit()
-    if not code:
+    if provider == "telegram" and not code:
         return "200 OK",{"step":"cancelled"}
     try:
-        sub,name = subject("telegram",{"code":code},nonce,verifier)
+        if provider == "apple":
+            sub, name, token = apple_subject(raw, nonce)
+        else:
+            sub, name = subject(provider, {"code": code}, nonce, verifier)
     except (ValueError,KeyError,TypeError,URLError,OSError,EOFError):
         return "403 Forbidden",{"error":"identity could not be verified"}
     db.execute("BEGIN IMMEDIATE")
-    if current_owner()!=owner:
+    if current_owner()!=owner or accounts.device_revoked(db, device):
         return "409 Conflict",{"error":"account changed"}
-    digest = accounts.sealed(accounts.secret_key(db),"telegram:"+sub)
-    status,result = accounts.complete_login(db,device,owner,"telegram",digest,intent,name)
+    digest = accounts.sealed(accounts.secret_key(db),provider+":"+sub)
+    if provider == "apple" and db.execute("SELECT 1 FROM apple_revocations WHERE digest=?", (digest,)).fetchone():
+        return "503 Service Unavailable", {"error": "previous Apple account removal in progress"}
+    status,result = accounts.complete_login(db,device,owner,provider,digest,intent,name)
+    if provider == "apple" and result.get("verified"):
+        target = current_owner()
+        db.execute("INSERT OR REPLACE INTO apple_credentials VALUES(?,?)", (target, token))
     return status, {"step":"complete"} if result.get("verified") else result

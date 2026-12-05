@@ -142,6 +142,7 @@ def handle(db, owner, path, method, body):
             WHERE excluded.captured_at>=sos_foreground.captured_at""", (owner,latitude,longitude,captured))
         nearby = db.execute("""SELECT i.id,i.latitude,i.longitude FROM sos_incidents i
             WHERE i.owner<>? AND i.created>=? AND NOT EXISTS(SELECT 1 FROM sos_closed WHERE incident=i.id)
+              AND i.owner NOT IN (SELECT id FROM hidden_riders)
               AND NOT EXISTS(SELECT 1 FROM sos_outbox o WHERE o.incident=i.id AND o.receiver=?)""",
                             (owner, now - PUSH_SECONDS, owner))
         db.executemany("INSERT OR IGNORE INTO sos_outbox(incident,receiver,status) VALUES (?,?,'in_app')",
@@ -183,6 +184,7 @@ def handle(db, owner, path, method, body):
             FROM sos_incidents i JOIN sos_outbox o ON o.incident=i.id
             LEFT JOIN sos_responses s ON s.incident=o.incident AND s.receiver=o.receiver
             WHERE o.receiver=? AND i.created>=? AND NOT EXISTS(SELECT 1 FROM sos_closed WHERE incident=i.id)
+                AND i.owner NOT IN (SELECT id FROM hidden_riders)
                 AND (s.action IS NULL OR s.action='accept')
             ORDER BY i.created DESC""", (owner, now - VISIBLE_SECONDS))
         alerts = [incident(row) for row in rows]
@@ -201,6 +203,7 @@ def handle(db, owner, path, method, body):
         db.execute("BEGIN IMMEDIATE")
         assigned = db.execute("""SELECT 1 FROM sos_outbox o JOIN sos_incidents i ON i.id=o.incident
             WHERE o.incident=? AND o.receiver=? AND i.created>=?
+              AND i.owner NOT IN (SELECT id FROM hidden_riders)
               AND NOT EXISTS(SELECT 1 FROM sos_closed WHERE incident=i.id)""",
             (identifier,owner,now - VISIBLE_SECONDS)).fetchone()
         if not assigned:
@@ -225,6 +228,7 @@ def handle(db, owner, path, method, body):
         db.execute("BEGIN IMMEDIATE")
         assigned = db.execute("""SELECT 1 FROM sos_outbox o JOIN sos_incidents i ON i.id=o.incident
             WHERE o.incident=? AND o.receiver=? AND i.created>=?
+                AND i.owner NOT IN (SELECT id FROM hidden_riders)
                 AND NOT EXISTS(SELECT 1 FROM sos_closed WHERE incident=i.id)""", (identifier, owner, now - VISIBLE_SECONDS)).fetchone()
         if not assigned:
             return "404 Not Found", {"error": "unknown SOS"}
@@ -260,13 +264,13 @@ def handle(db, owner, path, method, body):
     db.execute("INSERT INTO sos_incidents VALUES (?,?,?,?,?,?,?,?)",
                (identifier, owner, now, name or "Райдер", equipment, latitude, longitude, accuracy))
     nearby = db.execute("""SELECT owner,latitude,longitude FROM sos_receivers
-                           WHERE owner<>? AND captured_at>=?""", (owner, now - FIX_MAX_AGE))
+                           WHERE owner<>? AND captured_at>=? AND owner NOT IN (SELECT id FROM hidden_riders)""", (owner, now - FIX_MAX_AGE))
     db.executemany("INSERT INTO sos_outbox(incident,receiver) VALUES (?,?)",
                    [(identifier, target) for target, lat, lon in nearby
                     if distance((latitude, longitude), (lat, lon)) <= RADIUS_METERS])
     if lan:
         foreground = db.execute("""SELECT owner,latitude,longitude FROM sos_foreground
-            WHERE owner<>? AND captured_at>=?""", (owner, now - FIX_MAX_AGE))
+            WHERE owner<>? AND captured_at>=? AND owner NOT IN (SELECT id FROM hidden_riders)""", (owner, now - FIX_MAX_AGE))
         db.executemany("INSERT OR IGNORE INTO sos_outbox(incident,receiver,status) VALUES (?,?,'in_app')",
                        [(identifier,target) for target,lat,lon in foreground
                         if distance((latitude,longitude),(lat,lon)) <= RADIUS_METERS])
@@ -326,6 +330,8 @@ def worker():
     import httpx
     import rider_community
     import rider_discovery
+    import rider_identity
+    import rider_moderation
 
     context = ssl.create_default_context()
     context.load_cert_chain(os.environ["RIDER_APNS_CERT"], os.environ.get("RIDER_APNS_KEY"))
@@ -334,7 +340,8 @@ def worker():
     with httpx.Client(base_url="https://" + host, http2=True, verify=context, timeout=4) as client, \
             closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as db:
         db.execute("PRAGMA foreign_keys=ON")
-        db.executescript(rider_community.SCHEMA + SCHEMA + rider_discovery.SCHEMA)
+        db.executescript(rider_community.SCHEMA + SCHEMA + rider_discovery.SCHEMA
+                         + rider_identity.SCHEMA + rider_moderation.SCHEMA)
 
         def push(token, identifier, expiration, name, equipment, reply):
             headers = {"apns-topic": topic, "apns-push-type": "alert", "apns-priority": "10",
@@ -378,6 +385,17 @@ def worker():
                        "apns-collapse-id": f"social-{sequence}"}
             return deliver(token, headers, {"aps": aps, "riderSocial": kind})
 
+        def revoke_apple_tokens():
+            with closing(sqlite3.connect(os.environ.get("RIDER_DB", "rider-profiles.sqlite3"), timeout=5)) as queue:
+                while True:
+                    try:
+                        rider_identity.revoke_pending(queue)
+                    except sqlite3.OperationalError:
+                        queue.rollback()
+                    time.sleep(15)
+
+        from threading import Thread
+        Thread(target=revoke_apple_tokens, name="rider-apple-revocations", daemon=True).start()
         while True:
             worker_batch(db, push)
             rider_discovery.push_batch(db, social_push)

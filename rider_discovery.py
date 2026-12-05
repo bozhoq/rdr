@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS login_mfa_pending(
  device TEXT PRIMARY KEY, owner TEXT NOT NULL, verifier BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS login_resets(
  device TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS retired_login_devices(device TEXT PRIMARY KEY);
 
 """
 
@@ -290,7 +291,46 @@ def bind_account(db, device, owner, target):
                    (device,target))
 
 
+def device_revoked(db, device):
+    return db.execute("SELECT 1 FROM retired_login_devices WHERE device=?", (device,)).fetchone() is not None
+
+
+def delete_account(db, device, owner):
+    db.execute("BEGIN IMMEDIATE")
+    linked = db.execute("SELECT owner FROM login_devices WHERE device=?", (device,)).fetchone()
+    if (linked[0] if linked else device) != owner:
+        return "409 Conflict", {"error": "account changed"}
+    if not db.execute("SELECT 1 FROM profiles WHERE id=?", (owner,)).fetchone():
+        return "404 Not Found", {"error": "unknown account"}
+    db.execute("""INSERT OR IGNORE INTO retired_login_devices
+        SELECT device FROM login_devices WHERE owner=? UNION SELECT ?""", (owner, owner))
+    devices = "SELECT device FROM login_devices WHERE owner=? UNION SELECT ?"
+    contacts = "SELECT digest FROM login_contacts WHERE owner=?"
+    db.execute(f"DELETE FROM login_challenges WHERE device IN ({devices}) OR digest IN ({contacts})",
+               (owner, owner, owner))
+    for table in ("login_mfa_pending", "login_resets"):
+        db.execute(f"DELETE FROM {table} WHERE owner=? OR device IN ({devices})", (owner, owner, owner))
+    db.execute(f"""DELETE FROM identity_returns WHERE state IN (SELECT state FROM identity_challenges
+        WHERE owner=? OR device IN ({devices}))""", (owner, owner, owner))
+    db.execute(f"DELETE FROM identity_challenges WHERE owner=? OR device IN ({devices})", (owner, owner, owner))
+    db.execute("""INSERT INTO apple_revocations SELECT ?,l.digest,c.token,0 FROM apple_credentials c
+        JOIN login_contacts l ON l.owner=c.owner AND l.kind='apple' WHERE c.owner=?""", (uuid.uuid4().hex, owner))
+    for table in ("login_devices", "login_contacts", "login_security", "sos_receivers", "sos_foreground",
+                  "sos_devices", "sos_incidents", "follows"):
+        db.execute(f"DELETE FROM {table} WHERE owner=?", (owner,))
+    for table in ("sos_outbox", "sos_responses"):
+        db.execute(f"DELETE FROM {table} WHERE receiver=?", (owner,))
+    db.execute("""WITH RECURSIVE removed(id) AS (
+        SELECT id FROM direct_messages WHERE sender=?
+        UNION SELECT m.message FROM message_context m JOIN removed r ON m.forwarded_from=r.id
+    ) DELETE FROM direct_messages WHERE id IN (SELECT id FROM removed)""", (owner,))
+    db.execute("DELETE FROM profiles WHERE id=?", (owner,))
+    return "200 OK", {"deleted": True}
+
+
 def complete_login(db, device, owner, kind, digest, intent, name="Райдер"):
+    if device_revoked(db, device):
+        return "401 Unauthorized", {"error": "account deleted"}
     found = db.execute("SELECT owner FROM login_contacts WHERE kind=? AND digest=?", (kind,digest)).fetchone()
     if intent == "link":
         if not db.execute("SELECT 1 FROM profiles WHERE id=?", (owner,)).fetchone():
@@ -302,7 +342,7 @@ def complete_login(db, device, owner, kind, digest, intent, name="Райдер")
             return "409 Conflict", {"error":"sign out first"}
         bind_account(db, device, owner, found[0])
         owner = found[0]
-    elif db.execute("SELECT 1 FROM login_contacts WHERE owner=? AND kind IN ('email','telegram')", (owner,)).fetchone():
+    elif db.execute("SELECT 1 FROM login_contacts WHERE owner=?", (owner,)).fetchone():
         return "409 Conflict", {"error":"sign out first"}
     if not found:
         bound = db.execute("SELECT 1 FROM login_contacts WHERE owner=? AND kind=?", (owner,kind)).fetchone()
@@ -358,11 +398,13 @@ def issue_login_code(db, *, key, device, address, digest, intent, ip, now):
 def account(db, owner, device, path, method, raw, ip):
     if (path, method) == ("/account", "GET"):
         linked = [row[0] for row in db.execute(
-            "SELECT kind FROM login_contacts WHERE owner=? AND kind IN ('email','telegram') ORDER BY kind", (owner,))]
+            "SELECT kind FROM login_contacts WHERE owner=? AND kind IN ('email','telegram','apple') ORDER BY kind", (owner,))]
         return "200 OK", {"methods":login_methods(), "linked":linked}
     if method != "POST" or path not in ("/account/start", "/account/verify"):
         return "404 Not Found", {"error":"unknown account request"}
     db.execute("BEGIN IMMEDIATE")
+    if device_revoked(db, device):
+        return "401 Unauthorized", {"error": "account deleted"}
     device_owner = db.execute("SELECT owner FROM login_devices WHERE device=?", (device,)).fetchone()
     owner = device_owner[0] if device_owner else device
     now = int(time.time())

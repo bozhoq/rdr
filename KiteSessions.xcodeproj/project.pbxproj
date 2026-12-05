@@ -6,6 +6,7 @@
     objects = {
 
 /* Begin PBXBuildFile section */
+        DDAE10000000000000000002 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = DDAE20000000000000000002 /* PrivacyInfo.xcprivacy */; };
         C00100000000000000000001 /* SessionApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00200000000000000000001 /* SessionApp.swift */; };
         C00100000000000000000002 /* SessionRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00200000000000000000002 /* SessionRecorder.swift */; };
         C00100000000000000000003 /* SessionLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00200000000000000000003 /* SessionLog.swift */; };
@@ -29,6 +30,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+        DDAE20000000000000000002 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
         C00200000000000000000001 /* SessionApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionApp.swift; sourceTree = "<group>"; };
         C00200000000000000000002 /* SessionRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRecorder.swift; sourceTree = "<group>"; };
         C00200000000000000000003 /* SessionLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionLog.swift; sourceTree = "<group>"; };
@@ -69,6 +71,7 @@
                 C00400000000000000000002 /* Sources */,
                 C00200000000000000000006 /* Assets.xcassets */,
                 C00200000000000000000004 /* Info.plist */,
+                DDAE20000000000000000002 /* PrivacyInfo.xcprivacy */,
                 DDAE20000000000000000001 /* WorldKiteSpots.json */,
                 C00400000000000000000003 /* Products */,
             );
@@ -158,6 +161,7 @@
             files = (
                 C00100000000000000000004 /* Assets.xcassets in Resources */,
                 DDAE10000000000000000001 /* WorldKiteSpots.json in Resources */,
+                DDAE10000000000000000002 /* PrivacyInfo.xcprivacy in Resources */,
             );
             runOnlyForDeploymentPostprocessing = 0;
         };
@@ -224,10 +228,10 @@
                 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
                 CODE_SIGN_ENTITLEMENTS = "$(RIDER_PUSH_ENTITLEMENTS)";
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 71;
+                CURRENT_PROJECT_VERSION = 72;
                 GENERATE_INFOPLIST_FILE = NO;
                 INFOPLIST_FILE = Info.plist;
-                MARKETING_VERSION = 0.21.24;
+                MARKETING_VERSION = 0.21.25;
                 PRODUCT_BUNDLE_IDENTIFIER = local.kitesessions.prototype;
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -241,10 +245,10 @@
                 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
                 CODE_SIGN_ENTITLEMENTS = "$(RIDER_PUSH_ENTITLEMENTS)";
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 71;
+                CURRENT_PROJECT_VERSION = 72;
                 GENERATE_INFOPLIST_FILE = NO;
                 INFOPLIST_FILE = Info.plist;
-                MARKETING_VERSION = 0.21.24;
+                MARKETING_VERSION = 0.21.25;
                 PRODUCT_BUNDLE_IDENTIFIER = local.kitesessions.prototype;
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

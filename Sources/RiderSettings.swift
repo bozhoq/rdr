@@ -1,5 +1,179 @@
+import AuthenticationServices
 import SwiftUI
 import AudioToolbox
+
+struct RiderReportTarget: Identifiable {
+    let kind: String
+    let id: String
+
+    init(_ kind: String, _ id: String) {
+        self.kind = kind
+        self.id = id
+    }
+
+    init(_ kind: String, _ id: UUID) { self.init(kind, id.uuidString.lowercased()) }
+}
+
+struct RiderReportSheet: View {
+    private enum Reason: String, CaseIterable, Identifiable {
+        case abuse, spam, sexual, violence, other
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .abuse: "Оскорбления или травля"
+            case .spam: "Спам или мошенничество"
+            case .sexual: "Сексуальный контент"
+            case .violence: "Угрозы или насилие"
+            case .other: "Другое"
+            }
+        }
+    }
+
+    let target: RiderReportTarget
+    @Environment(\.dismiss) private var dismiss
+    @State private var reason: Reason = .abuse
+    @State private var detail = ""
+    @State private var sending = false
+    @State private var sent = false
+    @State private var error = false
+
+    var body: some View {
+        NavigationStack {
+            if sent {
+                ContentUnavailableView("Жалоба отправлена", systemImage: "checkmark.circle",
+                                       description: Text("Команда Rider проверит жалобу."))
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+            } else {
+                Form {
+                    Picker("Причина", selection: $reason) {
+                        ForEach(Reason.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                    TextField("Подробности (необязательно)", text: $detail, axis: .vertical)
+                        .lineLimit(2...4)
+                        .onChange(of: detail) { _, value in
+                            if value.count > 500 { detail = String(value.prefix(500)) }
+                        }
+                    if error { Text("Не удалось отправить жалобу. Попробуй ещё раз.").foregroundStyle(.secondary) }
+                    Button("Отправить жалобу") { Task { await send() } }.disabled(sending)
+                }
+                .navigationTitle("Пожаловаться")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    @MainActor private func send() async {
+        guard !sending else { return }
+        sending = true
+        defer { sending = false }
+        do {
+            let body = try JSONEncoder().encode(["kind": target.kind, "subject": target.id,
+                                                 "reason": reason.rawValue, "detail": detail])
+            let reply: [String: Bool] = try await RiderCommunity.decode("safety/reports", method: "POST", body: body)
+            sent = reply["reported"] == true
+            error = !sent
+        } catch { self.error = true }
+    }
+}
+
+struct RiderSafetyMenu: View {
+    static let blocksChanged = Notification.Name("RiderBlocksChanged")
+    let target: RiderReportTarget
+    var rider: String? = nil
+    var onBlock: () -> Void = {}
+    @State private var reporting = false
+    @State private var confirming = false
+    @State private var failed = false
+
+    var body: some View {
+        Menu {
+            Button("Пожаловаться", systemImage: "flag") { reporting = true }
+            if rider != nil {
+                Button("Заблокировать райдера", systemImage: "person.crop.circle.badge.minus", role: .destructive) {
+                    confirming = true
+                }
+            }
+        } label: {
+            RiderCompactAction(icon: "ellipsis")
+        }
+        .accessibilityLabel("Пожаловаться или открыть действия")
+        .sheet(isPresented: $reporting) { RiderReportSheet(target: target) }
+        .confirmationDialog("Заблокировать райдера?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Заблокировать", role: .destructive) { Task { await block() } }
+        } message: {
+            Text("Вы перестанете видеть друг друга в Rider и обмениваться сообщениями. Блокировку можно снять в настройках.")
+        }
+        .alert("Не удалось заблокировать райдера", isPresented: $failed) { Button("Готово", role: .cancel) {} }
+    }
+
+    @MainActor private func block() async {
+        guard let rider else { return }
+        do {
+            let result: [String: Bool] = try await RiderCommunity.decode("safety/blocks/" + rider, method: "PUT")
+            if result["blocked"] == true {
+                NotificationCenter.default.post(name: Self.blocksChanged, object: nil)
+                onBlock()
+            }
+            else { failed = true }
+        } catch { failed = true }
+    }
+}
+
+struct RiderBlockedAccounts: View {
+    private struct Blocked: Decodable, Identifiable {
+        let id: String
+        let name: String
+        let username: String?
+    }
+
+    @State private var people: [Blocked] = []
+    @State private var loading = true
+    @State private var failed = false
+    @State private var updating: String?
+
+    var body: some View {
+        List {
+            if loading { ProgressView() }
+            else if people.isEmpty && !failed { Text("Заблокированных райдеров пока нет.").foregroundStyle(.secondary) }
+            ForEach(people) { person in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(person.name).fontWeight(.semibold)
+                        if let handle = person.username { Text("@" + handle).font(.caption).foregroundStyle(.secondary) }
+                    }
+                    Spacer()
+                    Button("Разблокировать") { Task { await unblock(person) } }.disabled(updating != nil)
+                }
+            }
+            if failed { Button("Повторить загрузку") { Task { await load() } } }
+        }
+        .navigationTitle("Заблокированные")
+        .task { await load() }
+        .refreshable { await load() }
+    }
+
+    @MainActor private func load() async {
+        defer { loading = false }
+        do { people = try await RiderCommunity.decode("safety/blocks"); failed = false }
+        catch { failed = true }
+    }
+
+    @MainActor private func unblock(_ person: Blocked) async {
+        updating = person.id
+        defer { updating = nil }
+        do {
+            let result: [String: Bool] = try await RiderCommunity.decode("safety/blocks/" + person.id, method: "DELETE")
+            if result["blocked"] == false {
+                people.removeAll { $0.id == person.id }
+                NotificationCenter.default.post(name: RiderSafetyMenu.blocksChanged, object: nil)
+            }
+            else { failed = true }
+        } catch { failed = true }
+    }
+}
 
 enum RiderAppearance: String, CaseIterable {
     case lagoon, system, light, dark
@@ -271,9 +445,33 @@ struct RiderSocialAlerts: ViewModifier {
 private struct RiderAccountAvailability: Decodable {
     let methods: [String: Bool]
     let linked: [String]
+    let informationPublished: Bool?
 
     var canRecover: Bool {
         linked.contains { methods[$0] == true }
+    }
+}
+
+struct RiderInformationLinks: View {
+    @State private var published = false
+
+    var body: some View {
+        Group {
+            if published, let endpoint = RiderCommunity.endpoint {
+                Link(destination: endpoint.appendingPathComponent("privacy")) {
+                    Label("Политика конфиденциальности", systemImage: "hand.raised.square")
+                }
+                Link(destination: endpoint.appendingPathComponent("support")) {
+                    Label("Поддержка Rider", systemImage: "questionmark.circle")
+                }
+            }
+        }
+        .task {
+            if !RiderCommunity.usesLANTrust,
+               let account: RiderAccountAvailability = try? await RiderCommunity.decode("account") {
+                published = account.informationPublished == true
+            }
+        }
     }
 }
 
@@ -285,6 +483,14 @@ struct RiderAccountAccessSettings: View {
 
     var body: some View {
         Form {
+            if account?.methods["apple"] == true || linked(.apple) {
+                Section {
+                    methodHeader(.apple)
+                    if account?.methods["apple"] == true && !linked(.apple) {
+                        RiderAppleLogin(intent: "link", onDone: refresh)
+                    }
+                }
+            }
             Section {
                 methodHeader(.telegram)
                 if account?.methods["telegram"] == true && !linked(.telegram) {
@@ -303,6 +509,7 @@ struct RiderAccountAccessSettings: View {
             }
             Section {
                 RiderAccountExitButton(recorder: recorder, action: .signOut)
+                RiderDeleteAccountButton(recorder: recorder)
                 if let notice {
                     Text(notice).font(.footnote).foregroundStyle(.secondary)
                     Button("Повторить") { Task { await load() } }
@@ -320,8 +527,8 @@ struct RiderAccountAccessSettings: View {
 
     private func methodHeader(_ method: RiderLoginMethod) -> some View {
         let active = linked(method)
-        let connected = method == .telegram ? "Привязан" : "Привязана"
-        let disconnected = method == .telegram ? "Не привязан" : "Не привязана"
+        let connected = method == .email ? "Привязана" : "Привязан"
+        let disconnected = method == .email ? "Не привязана" : "Не привязан"
         return HStack(spacing: 12) {
             RiderLoginIcon(method: method, size: 44).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
@@ -380,7 +587,7 @@ struct RiderAccountExitButton: View {
         .confirmationDialog(action.title + "?", isPresented: $confirming, titleVisibility: .visible) {
             Button(action == .signOut ? "Выйти" : "Сменить", role: action.role, action: leave)
         } message: {
-            Text(action == .signOut ? "Для повторного входа используй Telegram или код из письма."
+            Text(action == .signOut ? "Для повторного входа используй привязанный способ входа."
                                      : "Этот аккаунт сохранится на iPhone для быстрого входа.")
         }
     }
@@ -399,7 +606,7 @@ struct RiderAccountExitButton: View {
             do {
                 let account: RiderAccountAvailability = try await RiderCommunity.decode("account")
                 guard account.canRecover else {
-                    notice = "Перед выходом привяжи Telegram или почту, чтобы сохранить доступ к профилю."
+                    notice = "Перед выходом привяжи Apple, Telegram или почту, чтобы сохранить доступ к профилю."
                     return
                 }
                 let current: RiderCommunity.Registration = try await RiderCommunity.decode("registration")
@@ -426,13 +633,63 @@ struct RiderAccountExitButton: View {
     }
 }
 
-private enum RiderLoginMethod: String {
-    case telegram, email
+struct RiderDeleteAccountButton: View {
+    @ObservedObject var recorder: SessionRecorder
+    @AppStorage("rider.accountID") private var accountID = ""
+    @State private var confirming = false
+    @State private var working = false
+    @State private var notice: String?
 
-    var title: String { self == .telegram ? "Telegram" : "Почта" }
-    var symbol: String { self == .telegram ? "paperplane.fill" : "envelope.fill" }
+    var body: some View {
+        Button(role: .destructive) { confirming = true } label: {
+            Label("Удалить аккаунт", systemImage: "person.crop.circle.badge.minus")
+        }
+        .disabled(working)
+        .confirmationDialog("Удалить аккаунт Rider?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Удалить навсегда", role: .destructive) { Task { await deleteAccount() } }
+        } message: {
+            Text("Профиль, публикации, сообщения, статистика и каталки этого аккаунта на этом iPhone будут удалены. Отменить удаление нельзя.")
+        }
+        if working { ProgressView("Удаляем аккаунт") }
+        if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
+    }
+
+    @MainActor private func deleteAccount() async {
+        guard !working, !accountID.isEmpty else { return }
+        guard recorder.live == nil, recorder.analyzingSessionID == nil else {
+            notice = "Сначала заверши и сохрани каталку."
+            return
+        }
+        let id = accountID
+        working = true
+        notice = nil
+        defer { working = false }
+        do {
+            let result: [String: Bool] = try await RiderCommunity.decode("account", method: "DELETE",
+                body: JSONEncoder().encode(["profileID": id]))
+            guard result["deleted"] == true else { throw URLError(.badServerResponse) }
+            try RiderLocalAccount.erase(id)
+        } catch {
+            notice = "Не удалось завершить удаление. Проверь подключение и попробуй ещё раз."
+        }
+    }
+}
+
+private enum RiderLoginMethod: String {
+    case telegram, email, apple
+
+    var title: String {
+        switch self { case .telegram: "Telegram"; case .email: "Почта"; case .apple: "Apple" }
+    }
+    var symbol: String {
+        switch self { case .telegram: "paperplane.fill"; case .email: "envelope.fill"; case .apple: "apple.logo" }
+    }
     var color: Color {
-        self == .telegram ? Color(red: 0.11, green: 0.54, blue: 0.79) : RiderTheme.accent
+        switch self {
+        case .telegram: Color(red: 0.11, green: 0.54, blue: 0.79)
+        case .email: RiderTheme.accent
+        case .apple: .black
+        }
     }
 }
 
@@ -446,6 +703,89 @@ private struct RiderLoginIcon: View {
             .foregroundStyle(.white)
             .frame(width: size, height: size)
             .background(method.color, in: Circle())
+    }
+}
+
+private struct RiderAppleLogin: View {
+    private struct Challenge: Decodable {
+        let state: String
+        let nonce: String
+    }
+
+    let intent: String
+    let onDone: (RiderCommunity.Registration) -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var challenge: Challenge?
+    @State private var requestedAt: Date?
+    @State private var working = false
+    @State private var notice: String?
+
+    var body: some View {
+        VStack(spacing: 8) {
+            SignInWithAppleButton(intent == "link" ? .continue : .signIn) { request in
+                request.requestedScopes = [.fullName]
+                request.nonce = challenge?.nonce
+                request.state = challenge?.state
+                working = true
+            } onCompletion: { result in
+                Task { await complete(result) }
+            }
+            .signInWithAppleButtonStyle(colorScheme == .dark ? .white : .black)
+            .frame(height: 46)
+            .disabled(challenge == nil || working)
+            .accessibilityHint(intent == "link" ? "Привязать Apple к текущему аккаунту Rider" : "")
+            if let notice {
+                Text(notice).font(.footnote).foregroundStyle(.secondary)
+            }
+            if challenge == nil, !working {
+                Button("Повторить") { Task { await prepare() } }.font(.footnote)
+            }
+        }
+        .task(id: scenePhase) {
+            if scenePhase == .active && !working,
+               requestedAt.map({ Date().timeIntervalSince($0) > 300 }) ?? true { await prepare() }
+        }
+    }
+
+    @MainActor private func prepare() async {
+        notice = nil
+        do {
+            let body = try JSONEncoder().encode(["provider": "apple", "intent": intent])
+            challenge = try await RiderCommunity.decode("account/identity/start", method: "POST", body: body)
+            requestedAt = Date()
+        } catch {
+            if !Task.isCancelled {
+                challenge = nil
+                notice = "Не удалось начать вход с Apple."
+            }
+        }
+    }
+
+    @MainActor private func complete(_ result: Result<ASAuthorization, Error>) async {
+        defer { working = false }
+        do {
+            let authorization = try result.get()
+            guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
+                  let state = challenge?.state, credential.state == state,
+                  let identity = credential.identityToken.flatMap({ String(data: $0, encoding: .utf8) }),
+                  let code = credential.authorizationCode.flatMap({ String(data: $0, encoding: .utf8) }) else {
+                throw URLError(.userAuthenticationRequired)
+            }
+            challenge = nil
+            let name = credential.fullName.map { PersonNameComponentsFormatter().string(from: $0) } ?? ""
+            let body = try JSONEncoder().encode(["provider": "apple", "state": state, "identityToken": identity,
+                                                 "code": code, "name": name])
+            let answer: [String: String] = try await RiderCommunity.decode("account/identity/finish", method: "POST", body: body)
+            guard answer["step"] == "complete" else { throw URLError(.userAuthenticationRequired) }
+            onDone(try await RiderCommunity.decode("registration"))
+        } catch let error as ASAuthorizationError where error.code == .canceled {
+            notice = nil
+        } catch RiderCommunity.Rejection.conflict {
+            notice = "Этот Apple Account уже связан с другим профилем Rider."
+        } catch {
+            notice = "Не удалось завершить вход с Apple. Попробуй ещё раз."
+        }
     }
 }
 
@@ -637,6 +977,7 @@ struct RiderSignInView: View {
     let onDone: (RiderCommunity.Registration) -> Void
     @State private var showEmail = false
     @State private var showProviders = false
+    @State private var appleAvailable = false
     @State private var restoring: String?
     @State private var accountError: String?
 
@@ -673,11 +1014,15 @@ struct RiderSignInView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("Войти через почту")
                     }
+                    if appleAvailable {
+                        RiderAppleLogin(intent: "login", onDone: onDone).frame(maxWidth: 300)
+                    }
                     if showEmail {
                         RiderEmailCodeView(intent: "login", onDone: onDone)
                             .frame(maxWidth: 300, alignment: .leading)
                     }
                 }
+                RiderInformationLinks().font(.footnote)
             }
             .padding(24)
             .frame(maxWidth: 430)
@@ -686,6 +1031,9 @@ struct RiderSignInView: View {
         .background(RiderTheme.canvas.ignoresSafeArea())
         .scrollDismissesKeyboard(.interactively)
         .task {
+            if let methods: RiderAccountAvailability = try? await RiderCommunity.decode("account") {
+                appleAvailable = methods.methods["apple"] == true
+            }
             guard RiderLocalAccount.savedAccounts.isEmpty else { return }
             if let profile: RiderCommunity.Registration = try? await RiderCommunity.decode("registration"),
                !Task.isCancelled, !profile.required, profile.verified == true {
@@ -702,7 +1050,7 @@ struct RiderSignInView: View {
             defer { restoring = nil }
             do { onDone(try await RiderCommunity.resumeSavedAccount(account.id)) }
             catch {
-                accountError = "Не удалось открыть сохранённый аккаунт. Проверь сеть или войди через Telegram или почту."
+                accountError = "Не удалось открыть сохранённый аккаунт. Проверь сеть или используй привязанный способ входа."
             }
         }
     }

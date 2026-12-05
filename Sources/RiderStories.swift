@@ -86,6 +86,9 @@ struct RiderStoriesStrip: View {
                 do { try await Task.sleep(for: .seconds(45)) } catch { return }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: RiderSafetyMenu.blocksChanged)) { _ in
+            Task { await load() }
+        }
     }
 
     private var storyStrip: some View {
@@ -309,6 +312,7 @@ private struct RiderStoryComposer: View {
             defer { publishing = false }
             do { onPublish(try await RiderCommunity.publishStory(post)) }
             catch RiderCommunity.Rejection.forbidden { self.error = "Для истории нужен публичный профиль." }
+            catch RiderCommunity.Rejection.moderated { self.error = RiderCommunity.Rejection.moderated.localizedDescription }
             catch { self.error = "Не удалось опубликовать историю. Попробуй ещё раз." }
         }
     }
@@ -565,6 +569,8 @@ private struct RiderStorySlide: View {
                     Button { confirmDelete = true } label: { RiderCompactAction(icon: "ellipsis") }
                         .disabled(deleting)
                         .accessibilityLabel("Действия с историей")
+                } else {
+                    RiderSafetyMenu(target: RiderReportTarget("story", story.id))
                 }
                 Button(action: close) { RiderCompactAction(icon: "xmark") }
                     .accessibilityLabel("Закрыть историю")

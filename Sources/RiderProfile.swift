@@ -398,7 +398,19 @@ enum RiderCommunity {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    enum Rejection: Error { case conflict, forbidden, notFound }
+    enum Rejection: LocalizedError {
+        case conflict, forbidden, notFound, accountDeleted, moderated
+
+        var errorDescription: String? {
+            switch self {
+            case .conflict: "Данные изменились. Обнови экран и попробуй ещё раз."
+            case .forbidden: "Это действие недоступно."
+            case .notFound: "Материал недоступен."
+            case .accountDeleted: "Этот аккаунт удалён."
+            case .moderated: "Текст не прошёл проверку. Измени его и попробуй ещё раз."
+            }
+        }
+    }
 
     private static func credentialQuery(_ endpoint: URL) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "RiderCommunity",
@@ -484,6 +496,8 @@ enum RiderCommunity {
         let statusCode = (response as? HTTPURLResponse)?.statusCode
         if statusCode == 409 { throw Rejection.conflict }
         if statusCode == 403 { throw Rejection.forbidden }
+        if statusCode == 410 { throw Rejection.accountDeleted }
+        if statusCode == 422 { throw Rejection.moderated }
         if statusCode == 404 && (path.hasPrefix("sos/") || (path.hasPrefix("stories/") && path.hasSuffix("/media"))) {
             throw Rejection.notFound
         }
@@ -781,6 +795,10 @@ struct RiderProfileView: View {
                         NavigationLink { Form { privacyControls }.navigationTitle("Конфиденциальность") } label: {
                             Label("Конфиденциальность", systemImage: "lock.fill")
                         }
+                        NavigationLink { RiderBlockedAccounts() } label: {
+                            Label("Заблокированные", systemImage: "hand.raised")
+                        }
+                        RiderInformationLinks()
                     }
                 }
                 if let profileError { Text(profileError).font(.footnote).foregroundStyle(.red) }
@@ -790,6 +808,7 @@ struct RiderProfileView: View {
                 if RiderCommunity.endpoint != nil {
                     Section {
                         RiderAccountExitButton(recorder: recorder, action: .signOut).disabled(savingProfile)
+                        RiderDeleteAccountButton(recorder: recorder).disabled(savingProfile)
                     }
                 }
             }
@@ -1720,6 +1739,13 @@ struct RiderPublicProfileView: View {
         .toolbar(.visible, for: .navigationBar)
         .navigationTitle(page?.rider.profile.username.map { "@" + $0 } ?? "Райдер")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let page, !page.mine {
+                ToolbarItem(placement: .topBarTrailing) {
+                    RiderSafetyMenu(target: RiderReportTarget("profile", page.rider.id), rider: page.rider.id) { dismiss() }
+                }
+            }
+        }
         .task(id: id) { await load() }
         .refreshable { await load() }
         .sheet(isPresented: $showingAchievements) {
